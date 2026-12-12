@@ -37,10 +37,10 @@ SECTIONS = [
 ]
 
 LOCOMO_CATEGORY = {
-    "single_hop": "单跳",
-    "multi_hop": "多跳",
+    "single-hop": "单跳",
+    "multi-hop": "多跳",
     "temporal": "时间推理",
-    "open_domain": "开放域",
+    "open-domain": "开放域",
     "adversarial": "对抗",
 }
 RAGAS_LABEL = {
@@ -49,6 +49,13 @@ RAGAS_LABEL = {
     "context_precision": "上下文精确率",
     "context_recall": "上下文召回率",
     "answer_correctness": "答案正确性",
+}
+RGB_METRICS = {
+    "noise": "抗噪准确率（60% 噪声）",
+    "reject": "全噪声拒答评测通过率",
+    "integrate": "信息整合准确率",
+    "fact_detection": "反事实错误识别率",
+    "fact_correction": "识别后的纠错率",
 }
 LME_MODE = {
     "long_context": "全量上下文",
@@ -308,7 +315,12 @@ def collect_tau(c):
         n = d.get("simulations")
         valid = d.get("valid_simulations")
         c.score(bid, "avg_reward", label + " 平均奖励", d.get("avg_reward"), 1, "τ² 各领域平均奖励", headline=True, n=valid)
-        c.score(bid, "pass_hat_1", label + " pass^1", d.get("pass_hat_1"), 1, "τ² 各领域 pass^1", n=n)
+        if bid == "tau-retail":
+            for k, value in sorted((d.get("pass_hat_ks") or {}).items()):
+                c.score(bid, "pass_hat_" + k, "零售 pass^" + k, value, 1,
+                        "τ² 按任务统计", headline=(k == "1"), n=d.get("scored_tasks"))
+        else:
+            c.score(bid, "pass_hat_1", label + " pass^1", d.get("pass_hat_1"), 1, "τ² 各领域 pass^1", n=n)
         issues = []
         if d.get("missing_tasks"):
             issues.append("缺失 task %d 个" % len(d["missing_tasks"]))
@@ -319,6 +331,9 @@ def collect_tau(c):
         c.bench(bid, label, "agent_task", coverage_status(d.get("coverage_ok")), n=n,
                 coverage="%s/%s 次模拟" % (d.get("simulations"), d.get("expected_simulations")), issues=issues,
                 counts=[sample_counts(n, valid, "次", d.get("expected_simulations"))])
+        if bid == "tau-retail" and "pass_hat_ks" in d:
+            c.benchmarks[-1]["scorer"] = "tau2.compute_metrics"
+            c.benchmarks[-1]["note"] = "官方平均奖励按模拟统计。pass^k 先逐任务计算连续 k 次全过的概率，再对任务取平均。排除基础设施错误。"
         c.benchmarks[-1]["error_count"] = d.get("error_count")
         c.benchmarks[-1]["valid_simulations"] = valid
 
@@ -335,6 +350,28 @@ def collect_knowledge(c):
         metrics = d.get("metrics") or {}
         n = d.get("samples")
         shard_counts = d.get("metric_shards", {})
+        if bid == "knowledge-zh":
+            controlled = d.get("rgb") or {}
+            for key, name in RGB_METRICS.items():
+                stat = controlled.get(key) or {}
+                total = stat.get("total")
+                if total:
+                    c.score(bid, key, name, stat["passed"] / total, 1, "RGB 受控材料",
+                            headline=key in PRIMARY_METRICS[bid], unit="%", n=total, passed=stat["passed"])
+            for key in RAG_PRIMARY:
+                c.score(bid, key, "RAGAS " + RAGAS_LABEL[key], metrics.get(key), 1, "端到端检索",
+                        n=n, metric_shards=shard_counts.get(key))
+            runs = d.get("controlled_runs", 0)
+            issues = [] if runs == 800 else ["受控材料问答不完整，不能用 RAGAS 代替官方成绩"]
+            if n != 500:
+                issues.append("辅助检索链路仅运行 %s/500 题" % n)
+            if d.get("errors"):
+                issues.append("检索链路报错 %d 条" % d["errors"])
+            c.bench(bid, label, "rag", coverage_status(d.get("coverage_ok") and runs == 800),
+                    n=runs, coverage="%s/800 次" % runs, issues=issues,
+                    counts=[sample_counts(runs, runs, "次", 800, "受控问答"), sample_counts(n, None, "题", 500, "检索")],
+                    note="300 题分别测抗噪和拒答，另各 100 题测整合和反事实。检索链路单独使用 RAGAS 诊断。")
+            continue
         incomplete = [key for key, counts in sorted(shard_counts.items()) if sum(counts.values()) < n]
         for key, value in sorted(metrics.items()):
             group = "检索质量" if key in ("context_precision", "context_recall") else "回答质量"
@@ -358,12 +395,15 @@ def collect_memory(c):
         c.bench("memory-locomo", "LoCoMo", "memory", "missing")
         return
     n = d.get("questions")
-    c.score("memory-locomo", "f1", "LoCoMo 总体 F1", d.get("f1"), 1, "LoCoMo 总体", headline=True, n=n)
-    c.score("memory-locomo", "bleu", "总体 BLEU（Go 版输出）", d.get("bleu"), 1, "LoCoMo 总体")
+    c.score("memory-locomo", "official_score", "LoCoMo 逐题平均分", d.get("official_score"), 1,
+            "LoCoMo", headline=True, n=d.get("graded_questions"))
     for cat, value in sorted((d.get("by_category") or {}).items()):
-        c.score("memory-locomo", "f1_" + cat, LOCOMO_CATEGORY.get(cat, cat), value.get("f1"), 1,
-                "LoCoMo 按题型 F1", n=value.get("count"))
-    c.bench("memory-locomo", "LoCoMo", "memory", coverage_status(d.get("coverage_ok")), n=n,
+        label = LOCOMO_CATEGORY.get(cat, cat) + ("拒答准确率" if cat == "adversarial" else " F1")
+        c.score("memory-locomo", "official_" + cat, label, value.get("official_score"), 1,
+                "按题型", n=value.get("count"))
+    if n and d.get("empty_answers") is not None:
+        c.eff("memory-locomo", "empty_rate", "LoCoMo 空答率", 100 * d["empty_answers"] / n, "%", False)
+    c.bench("memory-locomo", "LoCoMo", "memory", coverage_status(d.get("coverage_ok") and d.get("official_score") is not None), n=n,
             coverage="%s/%s 题" % (n, d.get("expected_questions")),
             counts=[sample_counts(n, d.get("graded_questions"), "题", d.get("expected_questions"))],
             note="空回答 %d 题" % d["empty_answers"] if d.get("empty_answers") is not None else None)
@@ -391,6 +431,25 @@ def collect_summary(c):
         d = c.load(bid + "-final", "summary.json")
         if not d:
             c.bench(bid, label, "context", "missing")
+            continue
+        if suffix == "lme":
+            counts = []
+            for mode, name in LME_MODE.items():
+                if mode == "summary_ondemand":
+                    name = "摘要加按需回查"
+                agg = d.get(mode) or {}
+                n = agg.get("graded_count")
+                c.score(bid, "accuracy_" + mode, name + " Judge 准确率", agg.get("accuracy"), 1,
+                        "LongMemEval", headline=(mode == "summary"), unit="%", n=n, passed=agg.get("correct_count"))
+                c.eff(bid, "tokens_" + mode, "LongMemEval " + name + " 平均 token", agg.get("avg_total_tokens"), "tokens", False)
+                c.eff(bid, "savings_" + mode, "LongMemEval " + name + " 输入 token 节省", agg.get("prompt_savings_vs_long"), "%", True)
+                counts.append(sample_counts(d.get("cases"), n, "题", d.get("expected_cases"), name))
+            issues = ["未取得判定 %d 次" % d["errors"]] if d.get("errors") else []
+            c.bench(bid, label, "context", coverage_status(d.get("coverage_ok") and not issues and
+                    (d.get("summary") or {}).get("accuracy") is not None), n=d.get("cases"),
+                    coverage=d.get("question_types"), issues=issues, counts=counts,
+                    note="裁判模型为 %s。摘要准确率计入维度，完整历史和按需回查用于对照。" % (d.get("judge_model") or "未记录"))
+            c.benchmarks[-1]["scorer"] = d.get("judge_model")
             continue
         for mode, mode_label in LME_MODE.items():
             agg = d.get(mode) or {}
@@ -423,15 +482,15 @@ def collect_skillcraft(c):
         return
     n = d.get("evolution_tasks")
     c.score("skillcraft", "baseline_score", "基线组得分", d.get("baseline_score"), 100, "SkillCraft 得分")
-    c.score("skillcraft", "evolution_score", "进化组得分", d.get("evolution_score"), 100, "SkillCraft 得分",
-            n=n)
+    c.score("skillcraft", "evolution_score", "进化组质量分", d.get("evolution_score"), 100, "SkillCraft 得分",
+            n=n, headline=True)
     c.score("skillcraft", "baseline_pass", "基线组通过率", d.get("baseline_pass_rate"), 100, "SkillCraft 通过率", unit="%")
-    c.score("skillcraft", "evolution_pass", "进化组通过率", d.get("evolution_pass_rate"), 100, "SkillCraft 通过率", unit="%")
+    c.score("skillcraft", "evolution_pass", "进化组通过率", d.get("evolution_pass_rate"), 100, "SkillCraft 通过率", unit="%", headline=True, n=n)
     gain = d.get("pass_rate_delta")
     if gain is None and d.get("evolution_pass_rate") is not None and d.get("baseline_pass_rate") is not None:
         gain = d["evolution_pass_rate"] - d["baseline_pass_rate"]
     c.score("skillcraft", "pass_gain", "进化组 − 基线组通过率", gain, 100, "组内增益",
-            headline=True, unit="百分点", n=n)
+            unit="百分点", n=n)
     counts = {}
     raw_counts = d.get("arm_counts")
     diagnostics = {}
@@ -475,7 +534,9 @@ def collect_gaia(c):
         issues.append("超时 %d 题" % d["timed_out"])
     c.bench("gaia", "GAIA", "reasoning", coverage_status(n and d.get("accuracy") is not None and not issues), n=n,
             coverage="%s 题（%s）" % (n, d.get("dataset") or "-"), issues=issues,
-            counts=[sample_counts(n, d.get("graded_cases"), "题")])
+            counts=[sample_counts(n, d.get("graded_cases"), "题")],
+            note="按 GAIA 官方答案匹配规则判分，分数仅适用于所选题集。" if d.get("scorer") else "历史自定义评分")
+    c.benchmarks[-1]["scorer"] = d.get("scorer")
 
 
 SOURCES = {
@@ -497,13 +558,13 @@ PRIMARY_METRICS = {
     "activationbench": ("static", "dynamic"),
     "anthropic_skills": ("agent_pass_rate",),
     "knowledge-en": RAG_PRIMARY,
-    "knowledge-zh": RAG_PRIMARY,
-    "memory-locomo": ("f1",),
+    "knowledge-zh": ("noise", "reject", "integrate", "fact_detection"),
+    "memory-locomo": ("official_score",),
     "summary-mtbench": ("overall",),
-    "summary-lme": ("f1_summary",),
+    "summary-lme": ("accuracy_summary",),
     "summary-qmsum": ("f1_summary",),
-    "skillcraft": ("pass_gain",),
-    "tau-retail": ("avg_reward",),
+    "skillcraft": ("evolution_pass", "evolution_score"),
+    "tau-retail": ("avg_reward", "pass_hat_1"),
     "tau-airline": ("avg_reward",),
     "tau-telecom": ("avg_reward",),
     "gaia": ("accuracy",),
@@ -664,6 +725,8 @@ def coverage_mismatch(metric, old, bench, prev_bench, case_groups):
 
 
 def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_run):
+    if bench.get("scorer") != prev_bench.get("scorer"):
+        return "指标口径不同"
     for key in case_series_for_score(metric["id"]):
         revision = CASE_SERIES.get(key, (None, None, None))[2]
         if revision and (run.get(revision) != prior_run.get(revision) or
@@ -787,7 +850,7 @@ def build_scorecard(results_dir, previous, meta, threshold):
 def conclusions(card):
     th = card["threshold"]
     benches = card["benchmarks"]
-    scores = [m for m in card["metrics"] if m["kind"] == "score"]
+    scores = [m for m in card["metrics"] if m["kind"] == "score" and m["headline"]]
     has_prev = card.get("previous_run") is not None
 
     ok = [b for b in benches if b["status"] == "ok"]
@@ -799,7 +862,6 @@ def conclusions(card):
                          key=lambda m: m["delta"] / m["scale"])
     improvements = sorted([m for m in scores if m["delta"] is not None and m["delta"] >= th * m["scale"] / 100],
                           key=lambda m: -m["delta"] / m["scale"])
-    head_regress = [m for m in regressions if m["headline"]]
 
     exclusions = {}
     for m in scores:
@@ -808,9 +870,9 @@ def conclusions(card):
             exclusions[reason] = exclusions.get(reason, 0) + 1
     if missing or failed:
         verdict, level = "评测未全部完成", "bad"
-    elif head_regress:
+    elif regressions:
         verdict, level = "主指标有下降，建议复核", "warn"
-    elif partial or regressions or any(b.get("scoring_status") == "partial" for b in benches):
+    elif partial or any(b.get("scoring_status") == "partial" for b in benches):
         verdict, level = "整体稳定，有局部问题需关注", "warn"
     elif exclusions:
         verdict, level = "部分指标无法对比", "warn"
@@ -1394,7 +1456,7 @@ def benchmark_detail(card, row, bench, metrics):
                  '<div class="scroll"><table class="detail-table"><thead><tr><th>指标 / 单位</th><th>基线</th><th>本次</th><th>实测变化</th></tr></thead><tbody>')
         for m in ms:
             label = '%s <small>%s%s</small>' % (esc(m["label"]), esc(m["unit"]),
-                                                ' · 主指标' if m["id"] in row["metrics"] else '')
+                                                ' · 主指标' if m["id"] in row["metrics"] else ' · 辅助指标')
             change = metric_change(m)
             p.append('<tr><td>%s</td><td>%s</td><td>%s</td><td class="%s">%s</td></tr>' %
                      (label, detail_value(m, True), detail_value(m, False), change_color(change), esc(change)))
@@ -1431,11 +1493,13 @@ SCORE_COLUMNS = {
     "activationbench": [("static", "静态挂载通过率"), ("dynamic", "动态激活通过率")],
     "anthropic_skills": [("tool_suite", "工具套件"), ("agent_pass_rate", "Agent 用例通过率")],
     "rag": [("answer_correctness", "答案正确性"), ("faithfulness", "忠实度"), ("context_recall", "上下文召回率")],
-    "memory-locomo": [("f1", "总体 F1")],
+    "knowledge-zh": [(key, RGB_METRICS[key]) for key in PRIMARY_METRICS["knowledge-zh"]],
+    "memory-locomo": [("official_score", "逐题平均分")],
     "summary-mtbench": [("overall", "综合分"), ("consistency", "一致性"), ("retention", "信息保留率")],
-    "summary-lme": [("llm_score_summary", "摘要模式 · 语义评分"), ("f1_summary", "摘要模式 · F1")],
+    "summary-lme": [("accuracy_summary", "摘要 Judge 准确率")],
     "summary-qmsum": [("rouge_" + key + "_summary", "摘要模式 · ROUGE-" + key.upper()) for key in ("1", "2", "l")],
-    "skillcraft": [("baseline_pass", "基线组通过率"), ("evolution_pass", "进化组通过率")],
+    "skillcraft": [("evolution_pass", "进化组通过率"), ("evolution_score", "进化组质量分")],
+    "tau-retail": [("avg_reward", "平均奖励"), ("pass_hat_1", "pass^1（按任务）")],
     "agent_task": [("avg_reward", "平均奖励（有效模拟）"), ("pass_hat_1", "pass^1（全部模拟）")],
     "gaia": [("accuracy", "准确率")],
 }
@@ -1494,7 +1558,7 @@ def conclusion_section(card):
 
     dims = card["dimensions"]
     benches = card["benchmarks"]
-    scored = {m["bench"] for m in card["metrics"] if m["kind"] == "score" and m["value"] is not None}
+    scored = {m["bench"] for m in card["metrics"] if m["kind"] == "score" and m["headline"] and m["value"] is not None}
     for series, rows in card["case_outcomes"].items():
         if any(verdict is not None for verdict in index_case_rows(rows).values()):
             scored.add(series.split(".")[0])
@@ -1717,6 +1781,13 @@ def render_markdown(card):
                     cells = [label + " / " + b["label"], result_status(b), count_text(b, False), count_text(b, True)]
                     cells += [m["label"], metric_value(m), metric_value(m, True), metric_change(m)] if m else ["—"] * 4
                     lines.append("| " + " | ".join(cells) + " |")
+    aux = [m for m in card["metrics"] if not m["headline"] and m["kind"] != "state"
+           and m["bench"] in ("knowledge-zh", "memory-locomo", "summary-lme", "skillcraft", "tau-retail", "gaia")]
+    if aux:
+        lines += ["", "## 辅助指标", "", "| Benchmark | 指标 | 本次 |", "|---|---|---:|"]
+        benches = bench_lookup(card)
+        for m in aux:
+            lines.append("| %s | %s | %s |" % (benches[m["bench"]]["label"], m["label"], metric_value(m)))
     cases = agent_case_details(card)
     if cases:
         lines += ["", "## Agent 用例结果", "", "| 分组 | 用例 | 本次结果 | 失败类型 | 原因 |", "|---|---|---|---|---|"]

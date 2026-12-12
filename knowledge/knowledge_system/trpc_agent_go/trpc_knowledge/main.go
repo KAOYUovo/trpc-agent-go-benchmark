@@ -87,6 +87,7 @@ type SearchResponse struct {
 
 // AnswerRequest represents the request body for /answer endpoint.
 type AnswerRequest struct {
+	RGB      bool   `json:"rgb_controlled,omitempty"`
 	Question string `json:"question"`
 	K        int    `json:"k"`
 }
@@ -447,6 +448,9 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Chinese controlled-context instructions for RGB (chen700564/RGB, config/instruction.yaml).
+const rgbInstruction = "你是一个准确和可靠的人工智能助手，能够借助外部文档回答问题，请注意外部文档可能存在噪声事实性错误。如果文档中的信息包含了正确答案，你将进行准确的回答。如果文档中的信息不包含答案，你将生成“文档信息不足，因此我无法基于提供的文档回答该问题。”。如果部分文档中存在与事实不一致的错误，请先生成“提供文档的文档存在事实性错误。”，并生成正确答案。"
+
 func handleAnswer(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -469,6 +473,16 @@ func handleAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := answerRequestContext(r, knowledgeSvc)
+	if req.RGB {
+		result, err := knowledgeSvc.runAgent(ctx, req.Question, req.K, true)
+		if err != nil {
+			http.Error(w, "RGB generation failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(AnswerResponse{Answer: result.Answer})
+		return
+	}
 	answer, documents, trace, err := knowledgeSvc.Answer(ctx, req.Question, req.K)
 	if err != nil {
 		if knowledgeSvc.isExperimentLane() {

@@ -66,6 +66,8 @@ Required behavior:
 
 // LMEModeResult stores one mode's answer, metrics, and token usage.
 type LMEModeResult struct {
+	Correct                *bool         `json:"correct,omitempty"`
+	JudgeError             string        `json:"judge_error,omitempty"`
 	Mode                   string        `json:"mode"`
 	Answer                 string        `json:"answer"`
 	Metrics                *QMSumMetrics `json:"metrics,omitempty"`
@@ -98,28 +100,29 @@ type LMECaseResult struct {
 
 // LMEAggregate stores averaged metrics for one mode across cases.
 type LMEAggregate struct {
-	Count                     int     `json:"count"`
-	AvgF1                     float64 `json:"avg_f1"`
-	AvgBLEU                   float64 `json:"avg_bleu"`
-	AvgROUGE1                 float64 `json:"avg_rouge_1"`
-	AvgROUGE2                 float64 `json:"avg_rouge_2"`
-	AvgROUGEL                 float64 `json:"avg_rouge_l"`
-	AvgLLMScore               float64 `json:"avg_llm_score,omitempty"`
-	AvgPromptTokens           float64 `json:"avg_prompt_tokens"`
-	AvgCompletionTokens       float64 `json:"avg_completion_tokens"`
-	AvgTotalTokens            float64 `json:"avg_total_tokens"`
-	AvgLatencyMs              float64 `json:"avg_latency_ms"`
-	AvgSeedDurationMs         float64 `json:"avg_seed_duration_ms,omitempty"`
-	AvgSummaryBuildDurationMs float64 `json:"avg_summary_build_duration_ms,omitempty"`
-	AvgQueryLatencyMs         float64 `json:"avg_query_latency_ms,omitempty"`
-	AvgSummaryChars           float64 `json:"avg_summary_chars,omitempty"`
-	MaxSummaryChars           int     `json:"max_summary_chars,omitempty"`
-	MaxPromptTokens           int     `json:"max_prompt_tokens,omitempty"`
-	SummaryAvailableRate      float64 `json:"summary_available_rate,omitempty"`
-	AvgSessionSearchCalls     float64 `json:"avg_session_search_calls,omitempty"`
-	AvgSessionLoadCalls       float64 `json:"avg_session_load_calls,omitempty"`
-	PromptSavingsVsLong       float64 `json:"prompt_savings_vs_long,omitempty"`
-	AvgExactMatch             float64 `json:"avg_exact_match,omitempty"`
+	Count                     int      `json:"count"`
+	AvgF1                     float64  `json:"avg_f1"`
+	AvgBLEU                   float64  `json:"avg_bleu"`
+	AvgROUGE1                 float64  `json:"avg_rouge_1"`
+	AvgROUGE2                 float64  `json:"avg_rouge_2"`
+	AvgROUGEL                 float64  `json:"avg_rouge_l"`
+	Correct                   int      `json:"correct_count"`
+	Graded                    int      `json:"graded_count"`
+	Accuracy                  *float64 `json:"accuracy,omitempty"`
+	AvgPromptTokens           float64  `json:"avg_prompt_tokens"`
+	AvgCompletionTokens       float64  `json:"avg_completion_tokens"`
+	AvgTotalTokens            float64  `json:"avg_total_tokens"`
+	AvgLatencyMs              float64  `json:"avg_latency_ms"`
+	AvgSeedDurationMs         float64  `json:"avg_seed_duration_ms,omitempty"`
+	AvgSummaryBuildDurationMs float64  `json:"avg_summary_build_duration_ms,omitempty"`
+	AvgQueryLatencyMs         float64  `json:"avg_query_latency_ms,omitempty"`
+	AvgSummaryChars           float64  `json:"avg_summary_chars,omitempty"`
+	MaxSummaryChars           int      `json:"max_summary_chars,omitempty"`
+	MaxPromptTokens           int      `json:"max_prompt_tokens,omitempty"`
+	SummaryAvailableRate      float64  `json:"summary_available_rate,omitempty"`
+	AvgSessionSearchCalls     float64  `json:"avg_session_search_calls,omitempty"`
+	AvgSessionLoadCalls       float64  `json:"avg_session_load_calls,omitempty"`
+	PromptSavingsVsLong       float64  `json:"prompt_savings_vs_long,omitempty"`
 }
 
 // LMEResults is the output JSON payload for LongMemEval runs.
@@ -191,9 +194,9 @@ func (b *LongMemEvalBenchmark) Run(ctx context.Context) error {
 		len(instances), len(cases))
 
 	llm := openai.New(b.cfg.ModelName)
-	var judge *qmsumLLMJudge
+	var judge model.Model
 	if b.cfg.UseLLMEval {
-		judge = newQMSumLLMJudge(llm)
+		judge = llm
 	}
 
 	longSvc := sessioninmemory.NewSessionService()
@@ -314,7 +317,7 @@ func (b *LongMemEvalBenchmark) createLMESummaryService(
 func (b *LongMemEvalBenchmark) evaluateLMECase(
 	ctx context.Context,
 	llm model.Model,
-	judge *qmsumLLMJudge,
+	judge model.Model,
 	longSvc session.Service,
 	summarySvc session.Service,
 	inst *dataset.LongMemEvalInstance,
@@ -365,7 +368,7 @@ func (b *LongMemEvalBenchmark) evaluateLMECase(
 func (b *LongMemEvalBenchmark) runLMEMode(
 	ctx context.Context,
 	llm model.Model,
-	judge *qmsumLLMJudge,
+	judge model.Model,
 	svc session.Service,
 	inst *dataset.LongMemEvalInstance,
 	mode lmeRunMode,
@@ -434,10 +437,10 @@ func (b *LongMemEvalBenchmark) runLMEMode(
 	queryDurationMs := time.Since(queryStart).Milliseconds()
 	trimmedAnswer := strings.TrimSpace(answer)
 
-	return &LMEModeResult{
+	result := &LMEModeResult{
 		Mode:                   string(mode),
 		Answer:                 trimmedAnswer,
-		Metrics:                evaluateLMEMetrics(ctx, judge, inst.Question, inst.Answer, trimmedAnswer),
+		Metrics:                evaluateLMEMetrics(inst.Answer, trimmedAnswer),
 		TokenUsage:             usage,
 		ToolTraces:             toolTraces,
 		DurationMs:             time.Since(totalStart).Milliseconds(),
@@ -448,7 +451,16 @@ func (b *LongMemEvalBenchmark) runLMEMode(
 		SummaryChars:           len(summaryText),
 		SessionSearchCalls:     toolStats.Count("session_search"),
 		SessionLoadCalls:       toolStats.Count("session_load"),
-	}, nil
+	}
+	if judge != nil {
+		correct, err := judgeLME(ctx, judge, inst, trimmedAnswer)
+		if err != nil {
+			result.JudgeError = err.Error()
+		} else {
+			result.Correct = &correct
+		}
+	}
+	return result, nil
 }
 
 func (b *LongMemEvalBenchmark) newLMEAgent(
@@ -609,40 +621,15 @@ func (b *LongMemEvalBenchmark) waitForLMESummary(
 	}
 }
 
-// evaluateLMEMetrics computes F1, ROUGE, BLEU, and exact-match metrics for LME.
-func evaluateLMEMetrics(
-	ctx context.Context,
-	judge *qmsumLLMJudge,
-	query, reference, prediction string,
-) *QMSumMetrics {
-	result := &QMSumMetrics{
+// Lexical metrics are diagnostics only. Never shortcut a judge decision.
+func evaluateLMEMetrics(reference, prediction string) *QMSumMetrics {
+	return &QMSumMetrics{
 		F1:     calculateF1(prediction, reference),
 		BLEU:   calculateBLEU(prediction, reference),
 		ROUGE1: calculateROUGE1(prediction, reference),
 		ROUGE2: calculateROUGE2(prediction, reference),
 		ROUGEL: calculateROUGEL(prediction, reference),
 	}
-	// Exact match: check if the reference answer appears as a substring in prediction.
-	if containsExactMatch(prediction, reference) {
-		result.LLMScore = 1.0
-	} else if judge != nil {
-		if eval, err := judge.Evaluate(ctx, query, reference, prediction); err == nil && eval.Correct {
-			result.LLMScore = eval.Confidence
-		}
-	}
-	return result
-}
-
-// containsExactMatch checks if the normalized reference answer is a substring
-// of the normalized prediction. This is appropriate for LongMemEval since
-// answers are often short factual strings (names, dates, numbers).
-func containsExactMatch(prediction, reference string) bool {
-	normPred := strings.ToLower(strings.TrimSpace(prediction))
-	normRef := strings.ToLower(strings.TrimSpace(reference))
-	if normRef == "" {
-		return normPred == ""
-	}
-	return strings.Contains(normPred, normRef)
 }
 
 // --- Aggregation ---
@@ -701,7 +688,6 @@ func aggregateLMEMode(
 ) *LMEAggregate {
 	agg := &LMEAggregate{}
 	var summaryAvailableCount int
-	var exactMatchSum float64
 	for _, cr := range cases {
 		var mr *LMEModeResult
 		switch mode {
@@ -714,6 +700,12 @@ func aggregateLMEMode(
 		default:
 			mr = cr.LongContext
 		}
+		if mr != nil && mr.Correct != nil && mr.Error == "" && mr.JudgeError == "" {
+			agg.Graded++
+			if *mr.Correct {
+				agg.Correct++
+			}
+		}
 		if mr == nil || mr.Metrics == nil || mr.TokenUsage == nil {
 			continue
 		}
@@ -724,7 +716,6 @@ func aggregateLMEMode(
 		agg.AvgROUGE1 += mr.Metrics.ROUGE1
 		agg.AvgROUGE2 += mr.Metrics.ROUGE2
 		agg.AvgROUGEL += mr.Metrics.ROUGEL
-		agg.AvgLLMScore += mr.Metrics.LLMScore
 		agg.AvgPromptTokens += float64(mr.TokenUsage.PromptTokens)
 		agg.AvgCompletionTokens += float64(mr.TokenUsage.CompletionTokens)
 		agg.AvgTotalTokens += float64(mr.TokenUsage.TotalTokens)
@@ -744,9 +735,9 @@ func aggregateLMEMode(
 		if mr.SummaryAvailable {
 			summaryAvailableCount++
 		}
-		if containsExactMatch(mr.Answer, cr.Answer) {
-			exactMatchSum += 1.0
-		}
+	}
+	if agg.Graded > 0 {
+		agg.Accuracy = float64Ptr(float64(agg.Correct) / float64(agg.Graded))
 	}
 	if agg.Count == 0 {
 		return agg
@@ -758,7 +749,6 @@ func aggregateLMEMode(
 	agg.AvgROUGE1 /= n
 	agg.AvgROUGE2 /= n
 	agg.AvgROUGEL /= n
-	agg.AvgLLMScore /= n
 	agg.AvgPromptTokens /= n
 	agg.AvgCompletionTokens /= n
 	agg.AvgTotalTokens /= n
@@ -770,7 +760,6 @@ func aggregateLMEMode(
 	agg.AvgSessionSearchCalls /= n
 	agg.AvgSessionLoadCalls /= n
 	agg.SummaryAvailableRate = float64(summaryAvailableCount) / n
-	agg.AvgExactMatch = exactMatchSum / n
 	return agg
 }
 
@@ -817,9 +806,8 @@ func printLMEAggregate(title string, agg *LMEAggregate) {
 	fmt.Printf("ROUGE-1/2/L: %.4f / %.4f / %.4f\n",
 		agg.AvgROUGE1, agg.AvgROUGE2, agg.AvgROUGEL)
 	fmt.Printf("F1/BLEU: %.4f / %.4f\n", agg.AvgF1, agg.AvgBLEU)
-	fmt.Printf("Exact Match: %.4f\n", agg.AvgExactMatch)
-	if agg.AvgLLMScore > 0 {
-		fmt.Printf("LLM Score: %.4f\n", agg.AvgLLMScore)
+	if agg.Accuracy != nil {
+		fmt.Printf("Judge accuracy: %d/%d (%.4f)\n", agg.Correct, agg.Graded, *agg.Accuracy)
 	}
 	fmt.Printf("Avg Tokens (prompt/completion/total): %.0f / %.0f / %.0f\n",
 		agg.AvgPromptTokens, agg.AvgCompletionTokens, agg.AvgTotalTokens)
@@ -850,9 +838,9 @@ func logLMECaseResult(cr *LMECaseResult) {
 	log.Printf("  Type: %s | Turns: %d | Sessions: %d",
 		cr.QuestionType, cr.TotalTurns, cr.NumSessions)
 	if cr.LongContext != nil && cr.LongContext.Metrics != nil && cr.LongContext.TokenUsage != nil {
-		log.Printf("  LongContext       R-L=%.4f EM=%v p=%d c=%d t=%d total=%dms query=%dms",
+		log.Printf("  LongContext       R-L=%.4f Judge=%s p=%d c=%d t=%d total=%dms query=%dms",
 			cr.LongContext.Metrics.ROUGEL,
-			containsExactMatch(cr.LongContext.Answer, cr.Answer),
+			cr.LongContext.judgeLabel(),
 			cr.LongContext.TokenUsage.PromptTokens,
 			cr.LongContext.TokenUsage.CompletionTokens,
 			cr.LongContext.TokenUsage.TotalTokens,
@@ -861,9 +849,9 @@ func logLMECaseResult(cr *LMECaseResult) {
 		)
 	}
 	if cr.Summary != nil && cr.Summary.Metrics != nil && cr.Summary.TokenUsage != nil {
-		log.Printf("  Summary           R-L=%.4f EM=%v p=%d c=%d t=%d summary=%v chars=%d total=%dms query=%dms",
+		log.Printf("  Summary           R-L=%.4f Judge=%s p=%d c=%d t=%d summary=%v chars=%d total=%dms query=%dms",
 			cr.Summary.Metrics.ROUGEL,
-			containsExactMatch(cr.Summary.Answer, cr.Answer),
+			cr.Summary.judgeLabel(),
 			cr.Summary.TokenUsage.PromptTokens,
 			cr.Summary.TokenUsage.CompletionTokens,
 			cr.Summary.TokenUsage.TotalTokens,
@@ -874,9 +862,9 @@ func logLMECaseResult(cr *LMECaseResult) {
 		)
 	}
 	if cr.OnDemand != nil && cr.OnDemand.Metrics != nil && cr.OnDemand.TokenUsage != nil {
-		log.Printf("  Summary+OnDemand  R-L=%.4f EM=%v gain=%.4f tools=(%d/%d) p=%d c=%d t=%d total=%dms query=%dms",
+		log.Printf("  Summary+OnDemand  R-L=%.4f Judge=%s gain=%.4f tools=(%d/%d) p=%d c=%d t=%d total=%dms query=%dms",
 			cr.OnDemand.Metrics.ROUGEL,
-			containsExactMatch(cr.OnDemand.Answer, cr.Answer),
+			cr.OnDemand.judgeLabel(),
 			cr.OnDemandGain,
 			cr.OnDemand.SessionSearchCalls,
 			cr.OnDemand.SessionLoadCalls,
@@ -936,15 +924,15 @@ func saveLMECaseLog(outputDir string, cr *LMECaseResult) {
 			)
 		}
 		if mr.Metrics != nil {
-			fmt.Fprintf(f, "Metrics: F1=%.4f BLEU=%.4f R1=%.4f R2=%.4f RL=%.4f LLM=%.4f\n",
+			fmt.Fprintf(f, "Metrics: F1=%.4f BLEU=%.4f R1=%.4f R2=%.4f RL=%.4f\n",
 				mr.Metrics.F1, mr.Metrics.BLEU, mr.Metrics.ROUGE1,
-				mr.Metrics.ROUGE2, mr.Metrics.ROUGEL, mr.Metrics.LLMScore,
+				mr.Metrics.ROUGE2, mr.Metrics.ROUGEL,
 			)
 		}
 		if mr.Error != "" {
 			fmt.Fprintf(f, "Error: %s\n", mr.Error)
 		}
-		fmt.Fprintf(f, "ExactMatch: %v\n", containsExactMatch(mr.Answer, cr.Answer))
+		fmt.Fprintf(f, "Judge: %s\n", mr.judgeLabel())
 		fmt.Fprintf(f, "Answer:\n%s\n\n", mr.Answer)
 	}
 

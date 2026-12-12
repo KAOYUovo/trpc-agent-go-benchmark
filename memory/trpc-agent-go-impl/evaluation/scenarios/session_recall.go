@@ -282,7 +282,7 @@ func (e *SessionRecallEvaluator) evaluateQA(
 			Question:      qa.Question,
 			Category:      qa.Category,
 			Expected:      qa.Answer,
-			Predicted:     fallbackAnswer,
+			Predicted:     "",
 			Metrics:       metrics.QAMetrics{F1: 0, BLEU: 0},
 			LatencyMs:     time.Since(start).Milliseconds(),
 			SessionRecall: recallTrace,

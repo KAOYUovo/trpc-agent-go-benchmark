@@ -273,7 +273,7 @@ func qaResultFromError(qa dataset.QAItem, err error) *QAResult {
 		Question:   qa.Question,
 		Category:   qa.Category,
 		Expected:   qa.Answer,
-		Predicted:  fallbackAnswer,
+		Predicted:  "", // Execution errors must never earn refusal credit.
 		Metrics:    m,
 	}
 }

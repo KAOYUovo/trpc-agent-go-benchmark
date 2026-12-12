@@ -334,6 +334,8 @@ def run_benchmark(args: argparse.Namespace, tau2_root: Path) -> None:
     print(f"agent={args.agent} trpc_planner={args.trpc_planner} domain={args.domain} tasks={len(tasks)} output={save_path}")
     results = run_tasks(config, tasks, save_path=save_path, save_dir=run_dir, results_format="json")
     metrics = compute_metrics(results)
+    if args.domain == "retail":
+        (run_dir / "official_metrics.json").write_text(metrics.model_dump_json(), encoding="utf-8")
     print(json.dumps(metrics.model_dump(mode="json"), indent=2, sort_keys=True))
     print(f"results={save_path}")
 

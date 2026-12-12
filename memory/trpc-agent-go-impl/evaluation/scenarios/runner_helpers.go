@@ -261,7 +261,7 @@ func buildHistoryMessages(
 	return all[len(all)-k:]
 }
 
-const fallbackAnswer = "The information is not available."
+const fallbackAnswer = dataset.UnavailableAnswer
 
 // qaSingleSearchInstruction is a strict instruction for the QA agent
 // to produce concise answers using memory_search tool.

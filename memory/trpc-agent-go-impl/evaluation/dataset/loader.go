@@ -183,7 +183,7 @@ type locomo10Turn struct {
 
 type locomo10Observation map[string]map[string][][]string
 
-const adversarialAnswerFallback = "The information is not available."
+const UnavailableAnswer = "No information available."
 
 func parseLoCoMo10Samples(data []byte) ([]*LoCoMoSample, error) {
 	var rawSamples []map[string]json.RawMessage
@@ -505,7 +505,7 @@ func decodeAnswer(
 		if decoded != "" {
 			return decoded
 		}
-		return adversarialAnswerFallback
+		return UnavailableAnswer
 	}
 	if decoded := decodeString(answer); decoded != "" {
 		return decoded
@@ -542,13 +542,13 @@ func decodeString(raw json.RawMessage) string {
 func mapCategory(category int) string {
 	switch category {
 	case 1:
-		return "single-hop"
-	case 2:
 		return "multi-hop"
-	case 3:
+	case 2:
 		return "temporal"
-	case 4:
+	case 3:
 		return "open-domain"
+	case 4:
+		return "single-hop"
 	case 5:
 		return "adversarial"
 	default:

@@ -540,7 +540,7 @@ type AnswerResult struct {
 // Answer answers a question using RAG with a fresh session.
 // Returns answer, documents (contexts from tool responses), trace, and error.
 func (s *KnowledgeService) Answer(ctx context.Context, question string, k int) (string, []*DocumentResult, *AgentTrace, error) {
-	result, err := s.runAgent(ctx, question, k)
+	result, err := s.runAgent(ctx, question, k, false)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -560,7 +560,7 @@ func (s *KnowledgeService) Answer(ctx context.Context, question string, k int) (
 
 // Tool description matching LangChain's search_knowledge_base tool
 
-func (s *KnowledgeService) runAgent(ctx context.Context, question string, k int) (*AnswerResult, error) {
+func (s *KnowledgeService) runAgent(ctx context.Context, question string, k int, rgb bool) (*AnswerResult, error) {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 
@@ -598,19 +598,25 @@ func (s *KnowledgeService) runAgent(ctx context.Context, question string, k int)
 
 	agentOptions := []llmagent.Option{
 		llmagent.WithModel(openaimodel.New(s.modelName, llmOptions...)),
-		llmagent.WithTools([]tool.Tool{searchTool}),
-		llmagent.WithInstruction(
-			"You are a helpful assistant that answers questions using a knowledge base search tool.\n\n" +
-				"CRITICAL RULES(IMPORTANT !!!):\n" +
-				"1. You MUST call the search tool AT LEAST ONCE before answering. NEVER answer without searching first.\n" +
-				"2. Answer ONLY using information retrieved from the search tool.\n" +
-				"3. Do NOT add external knowledge, explanations, or context not found in the retrieved documents.\n" +
-				"4. Do NOT provide additional details, synonyms, or interpretations beyond what is explicitly stated in the search results.\n" +
-				"5. Use the search tool at most 3 times. If you haven't found the answer after 3 searches, provide the best answer from what you found.\n" +
-				"6. Be concise and stick strictly to the facts from the retrieved information.\n" +
-				"7. Give only the direct answer.",
-		),
 		llmagent.WithGenerationConfig(genConfig),
+	}
+	if rgb {
+		// Controlled RGB passages must not be supplemented by the search tool.
+		agentOptions = append(agentOptions, llmagent.WithInstruction(rgbInstruction))
+	} else {
+		agentOptions = append(agentOptions, llmagent.WithTools([]tool.Tool{searchTool}),
+			llmagent.WithInstruction(
+				"You are a helpful assistant that answers questions using a knowledge base search tool.\n\n"+
+					"CRITICAL RULES(IMPORTANT !!!):\n"+
+					"1. You MUST call the search tool AT LEAST ONCE before answering. NEVER answer without searching first.\n"+
+					"2. Answer ONLY using information retrieved from the search tool.\n"+
+					"3. Do NOT add external knowledge, explanations, or context not found in the retrieved documents.\n"+
+					"4. Do NOT provide additional details, synonyms, or interpretations beyond what is explicitly stated in the search results.\n"+
+					"5. Use the search tool at most 3 times. If you haven't found the answer after 3 searches, provide the best answer from what you found.\n"+
+					"6. Be concise and stick strictly to the facts from the retrieved information.\n"+
+					"7. Give only the direct answer.",
+			),
+		)
 	}
 	if s.isExperimentLane() {
 		toolCallbacks := tool.NewCallbacks()

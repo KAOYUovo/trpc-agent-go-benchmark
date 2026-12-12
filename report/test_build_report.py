@@ -349,18 +349,96 @@ class ReportTests(unittest.TestCase):
         metric = next(m for m in current["metrics"] if m["id"] == "knowledge-zh.faithfulness")
         self.assertEqual((metric["prev"], metric["value"], metric["delta"]), (.70, .90, None))
         rendered = build_report.render_html(current)
-        self.assertIn("RGB 中文 · 基线 70.0 · 本次 90.0", rendered)
+        self.assertNotIn("RGB 中文 · 基线 70.0 · 本次 90.0", rendered)
         overview = self.capability_card(current, "rag")
-        self.assertIn("实测分差", overview)
-        self.assertIn("+11.00", overview)
+        self.assertNotIn("实测分差", overview)
+        self.assertNotIn("+11.00", overview)
         self.assertIn('class="score-values"', rendered)
         summary = build_report.conclusion_section(current)
-        self.assertNotIn("RGB 中文", summary)
+        # Diagnostic RAGAS rows do not constitute a controlled RGB score.
+        self.assertIn("RGB 中文", summary.split("未取得成绩的评测为")[1].split("</p>")[0])
         detail = rendered.split('<article id="bench-knowledge-zh"', 1)[1].split("</article>", 1)[0]
         self.assertIn('<td class="up">+0.200</td>', detail)
         self.assertNotIn("覆盖不同", rendered)
         self.assertNotIn("覆盖不同", build_report.render_markdown(current))
         self.assertEqual(metric["comparison_reason"], "覆盖不同")
+
+
+    def test_official_scores_and_diagnostics(self):
+        self.archive("knowledge-zh-final", {
+            "samples": 500, "controlled_runs": 800, "coverage_ok": True,
+            "rgb": {k: {"passed": n // 2, "total": n} for k, n in
+                    (("noise", 300), ("reject", 300), ("integrate", 100), ("fact_detection", 100))},
+            "metrics": {"answer_correctness": .96, "context_recall": .98, "faithfulness": .99},
+        })
+        self.archive("summary-lme-final", {"cases": 4, "coverage_ok": True,
+            "summary": {"accuracy": .5, "graded_count": 4, "correct_count": 2, "avg_f1": .01},
+            "summary_ondemand": {"accuracy": .75, "graded_count": 4, "correct_count": 3},
+            "long_context": {"accuracy": 1, "graded_count": 4, "correct_count": 4}})
+        self.archive("memory-final", {"questions": 10, "graded_questions": 10, "coverage_ok": True,
+            "official_score": .25, "f1": .4, "empty_answers": 2,
+            "by_category": {"multi-hop": {"count": 2, "official_score": .5}}})
+        self.archive("skillcraft-final", {"evolution_score": 70, "evolution_pass_rate": 80,
+            "baseline_pass_rate": 90, "coverage_ok": True})
+        self.archive("tau-final", {"pass_hat_ks": {"1": .875, "2": .75}, "scored_tasks": 2,
+            "simulations": 8, "valid_simulations": 7, "avg_reward": .9, "coverage_ok": True})
+        card = self.card()
+        metrics = build_report.metric_lookup(card)
+        for bid, score in [("memory-locomo", 25), ("summary-lme", 50), ("skillcraft", 75),
+                           ("knowledge-zh", 50), ("tau-retail", 88.75)]:
+            row = next(row for d in card["dimensions"] for row in d["benchmarks"] if row["id"] == bid)
+            self.assertAlmostEqual(build_report.primary_score(row, metrics, "value"), score)
+        self.assertEqual(metrics["memory-locomo.empty_rate"]["value"], 20)
+        self.assertEqual(metrics["tau-retail.pass_hat_2"]["n"], 2)
+        self.assertNotIn("summary-lme.f1_summary", metrics)
+        for key in ("knowledge-zh.faithfulness", "skillcraft.pass_gain", "summary-lme.accuracy_summary_ondemand"):
+            self.assertFalse(metrics[key]["headline"])
+        html = build_report.render_html(card)
+        self.assertIn("多跳 F1", html)
+        md = build_report.render_markdown(card)
+        self.assertIn("摘要 Judge 准确率", md)
+        self.assertIn("进化组 − 基线组通过率", md.split("## 辅助指标")[1])
+
+    def test_no_fallback_to_legacy_scores(self):
+        self.archive("memory-final", {"coverage_ok": True, "questions": 1, "f1": .9})
+        self.archive("summary-lme-final", {"coverage_ok": True, "cases": 1,
+                     "summary": {"avg_llm_score": .9, "avg_f1": .9}})
+        self.archive("knowledge-zh-final", {"coverage_ok": True, "samples": 500,
+                     "metrics": {"answer_correctness": 1}})
+        card = self.card()
+        benches = build_report.bench_lookup(card)
+        for bid in ("memory-locomo", "summary-lme", "knowledge-zh"):
+            self.assertEqual(benches[bid]["status"], "partial")
+            self.assertFalse(any(m["headline"] for m in card["metrics"] if m["bench"] == bid))
+
+    def test_auxiliary_scores_do_not_trigger_regressions(self):
+        def run(baseline_pass, previous=None):
+            self.archive("skillcraft-final", {"coverage_ok": True, "evolution_tasks": 10,
+                "evolution_pass_rate": 90, "evolution_score": 85, "baseline_pass_rate": baseline_pass})
+            return self.card(previous)
+        card = run(60, run(90))
+        self.assertEqual(build_report.metric_lookup(card)["skillcraft.baseline_pass"]["delta"], -30)
+        self.assertEqual(build_report.conclusions(card)["regressions"], [])
+        self.assertEqual(build_report.conclusions(card)["improvements"], [])
+
+    def test_lme_judge_change_excludes_old_scores(self):
+        def run(judge, baseline=None):
+            self.archive("summary-lme-final", {"cases": 4, "coverage_ok": True, "judge_model": judge,
+                "summary": {"accuracy": .5, "graded_count": 4, "correct_count": 2}})
+            return self.card(baseline)
+        first = run("judge-a")
+        same = run("judge-a", first)
+        changed = run("judge-b", first)
+        self.assertEqual(build_report.metric_lookup(same)["summary-lme.accuracy_summary"]["delta"], 0)
+        self.assertIsNone(build_report.metric_lookup(changed)["summary-lme.accuracy_summary"]["delta"])
+
+    def test_gaia_scorer_change_excludes_old_scores(self):
+        def gaia(scorer, baseline):
+            with zipfile.ZipFile(str(self.root / "gaia.zip"), "w") as z:
+                z.writestr("gaia/report.json", json.dumps({"total": 4, "accuracy": 50, "scorer": scorer}))
+            return self.card(baseline)
+        new = gaia("gaia-leaderboard-v1", gaia(None, None))
+        self.assertIsNone(build_report.metric_lookup(new)["gaia.accuracy"]["delta"])
 
 
 if __name__ == "__main__":
