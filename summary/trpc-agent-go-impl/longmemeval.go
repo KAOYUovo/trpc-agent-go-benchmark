@@ -66,6 +66,8 @@ Required behavior:
 
 // LMEModeResult stores one mode's answer, metrics, and token usage.
 type LMEModeResult struct {
+	JudgeFinishReason      string        `json:"judge_finish_reason,omitempty"`
+	JudgeUsage             *TokenUsage   `json:"judge_usage,omitempty"`
 	Correct                *bool         `json:"correct,omitempty"`
 	JudgeError             string        `json:"judge_error,omitempty"`
 	Mode                   string        `json:"mode"`
@@ -127,6 +129,8 @@ type LMEAggregate struct {
 
 // LMEResults is the output JSON payload for LongMemEval runs.
 type LMEResults struct {
+	JudgeModel     string           `json:"judge_model,omitempty"`
+	JudgeMaxTokens int              `json:"judge_max_tokens,omitempty"`
 	Timestamp      string           `json:"timestamp"`
 	Model          string           `json:"model"`
 	DatasetFormat  string           `json:"dataset_format"`
@@ -155,6 +159,9 @@ func newLongMemEvalBenchmark(cfg *appConfig) *LongMemEvalBenchmark {
 }
 
 func (b *LongMemEvalBenchmark) Run(ctx context.Context) error {
+	if b.cfg.LongMemEval.Rejudge {
+		return b.rejudge(ctx, openai.New(b.cfg.ModelName))
+	}
 	log.Printf("=== Summary Evaluation (LongMemEval) ===")
 	log.Printf("Model: %s", b.cfg.ModelName)
 	log.Printf("Dataset: %s", b.cfg.DatasetPath)
@@ -229,10 +236,17 @@ func (b *LongMemEvalBenchmark) Run(ctx context.Context) error {
 		Cases:          make([]*LMECaseResult, 0, len(cases)),
 	}
 
+	if judge != nil {
+		results.JudgeModel = b.cfg.ModelName
+		results.JudgeMaxTokens = lmeJudgeMaxTokens
+	}
 	start := time.Now()
 	completed := make(map[string]bool)
 	if b.cfg.Resume {
 		if checkpoint := loadLMECheckpoint(b.cfg.OutputDir); checkpoint != nil {
+			if checkpoint.JudgeModel != results.JudgeModel || checkpoint.JudgeMaxTokens != results.JudgeMaxTokens {
+				return fmt.Errorf("checkpoint judge settings changed, start a new run or rejudge the saved answers")
+			}
 			results = checkpoint
 			completed = make(map[string]bool, len(results.Cases))
 			for _, cr := range results.Cases {
@@ -274,8 +288,7 @@ func (b *LongMemEvalBenchmark) Run(ctx context.Context) error {
 
 	aggregateLMEResults(results)
 	printLMEResults(results)
-	saveLMEResults(b.cfg.OutputDir, results)
-	return nil
+	return saveLMEResults(b.cfg.OutputDir, results)
 }
 
 func (b *LongMemEvalBenchmark) createLMESummaryService(
@@ -453,12 +466,7 @@ func (b *LongMemEvalBenchmark) runLMEMode(
 		SessionLoadCalls:       toolStats.Count("session_load"),
 	}
 	if judge != nil {
-		correct, err := judgeLME(ctx, judge, inst, trimmedAnswer)
-		if err != nil {
-			result.JudgeError = err.Error()
-		} else {
-			result.Correct = &correct
-		}
+		result.judge(ctx, judge, inst)
 	}
 	return result, nil
 }
@@ -946,23 +954,15 @@ func saveLMECaseLog(outputDir string, cr *LMECaseResult) {
 	writeMode("SUMMARY ON-DEMAND", cr.OnDemand)
 }
 
-func saveLMEResults(outputDir string, results *LMEResults) {
+func saveLMEResults(outputDir string, results *LMEResults) error {
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		log.Printf("mkdir LME output dir: %v", err)
-		return
+		return err
 	}
-
-	path := filepath.Join(outputDir, "results.json")
 	data, err := json.MarshalIndent(results, "", "  ")
 	if err != nil {
-		log.Printf("marshal LME results: %v", err)
-		return
+		return err
 	}
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		log.Printf("write LME results: %v", err)
-		return
-	}
-	log.Printf("Results saved to: %s", path)
+	return os.WriteFile(filepath.Join(outputDir, "results.json"), data, 0644)
 }
 
 func saveLMECheckpoint(outputDir string, results *LMEResults) {

@@ -654,11 +654,15 @@ func (s *KnowledgeService) runAgent(ctx context.Context, question string, k int,
 		reasoningStepCount int  // Counter for reasoning steps
 	)
 
-	log.Infof("[Agent] ========== Processing question: %s ==========", question)
+	if !rgb {
+		log.Infof("[Agent] ========== Processing question: %s ==========", question)
+	}
 
 	for evt := range eventChan {
 		if evt.Error != nil {
-			log.Errorf("[Agent] Event error: %v", evt.Error)
+			if !rgb {
+				log.Errorf("[Agent] Event error: %v", evt.Error)
+			}
 			return nil, fmt.Errorf("event error: %v", evt.Error)
 		}
 

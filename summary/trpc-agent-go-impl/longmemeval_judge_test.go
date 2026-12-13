@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -36,12 +40,23 @@ func TestJudgePrompts(t *testing.T) {
 
 type fixedLMEJudge struct {
 	model.Model
-	label string
+	label  string
+	failed bool
 }
 
 func (j fixedLMEJudge) GenerateContent(ctx context.Context, request *model.Request) (<-chan *model.Response, error) {
+	if j.failed {
+		return nil, errors.New("sensitive error body")
+	}
+	if request.MaxTokens == nil || *request.MaxTokens != 256 {
+		panic("unexpected judge budget")
+	}
+	reason := "stop"
+	if j.label == "" {
+		reason = "length"
+	}
 	ch := make(chan *model.Response, 1)
-	ch <- &model.Response{Choices: []model.Choice{{Message: model.Message{Content: j.label}}}}
+	ch <- &model.Response{Usage: &model.Usage{CompletionTokens: 10}, Choices: []model.Choice{{FinishReason: &reason, Message: model.Message{Content: j.label}}}}
 	close(ch)
 	return ch, nil
 }
@@ -53,10 +68,47 @@ func TestLMEAnswerMentionDoesNotOverrideJudge(t *testing.T) {
 		correct, missing bool
 	}{
 		{"no", false, false}, {"Yes.", true, false}, {"", false, true},
+		{"yesterday", false, true}, {"yes or no", false, true}, {"nil", false, true},
 	} {
-		correct, err := judgeLME(context.Background(), fixedLMEJudge{label: tc.label}, q, "Not Rome")
-		if correct != tc.correct || (err != nil) != tc.missing {
-			t.Errorf("label %q: %t %v", tc.label, correct, err)
+		m := &LMEModeResult{Answer: "Not Rome"}
+		m.judge(context.Background(), fixedLMEJudge{label: tc.label}, q)
+		if (m.Correct == nil) != tc.missing || (m.JudgeError != "") != tc.missing || (!tc.missing && *m.Correct != tc.correct) {
+			t.Errorf("label %q: %+v", tc.label, m)
+		}
+		if m.JudgeUsage.CompletionTokens != 10 || tc.label == "" && m.JudgeFinishReason != "length" {
+			t.Errorf("missing usage: %+v", m)
+		}
+	}
+}
+
+func TestRejudgeLME(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "results.json")
+	data := []byte(`{"dataset_format":"longmemeval","cases":[{"question_type":"single-session-user","question":"Where?","answer":"Rome","summary":{"answer":"Rome","correct":true},"long_context":{"answer":"UK","judge_error":"timeout"},"summary_ondemand":{"error":"failed"}}]}`)
+	if err := os.WriteFile(input, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &appConfig{DatasetPath: input, OutputDir: dir, ModelName: "judge"}
+	b := newLongMemEvalBenchmark(cfg)
+	ctx := context.Background()
+	if b.rejudge(ctx, fixedLMEJudge{}) == nil {
+		t.Fatal("must not overwrite input")
+	}
+	cfg.OutputDir = filepath.Join(dir, "new")
+	for _, failed := range []bool{true, false} {
+		if err := b.rejudge(ctx, fixedLMEJudge{label: "no", failed: failed}); err != nil {
+			t.Fatal(err)
+		}
+		var got LMEResults
+		raw, err := os.ReadFile(filepath.Join(cfg.OutputDir, "results.json"))
+		if err != nil || json.Unmarshal(raw, &got) != nil {
+			t.Fatalf("read results: %v", err)
+		}
+		if got.JudgeModel != "judge" || got.OnDemand.Graded != 0 || got.Summary.Correct != 0 || got.Cases[0].Summary.Answer != "Rome" {
+			t.Fatal(string(raw))
+		}
+		if failed && (got.Summary.Graded != 0 || strings.Contains(string(raw), "sensitive")) || !failed && (got.Summary.Graded != 1 || got.LongContext.Graded != 1) {
+			t.Fatal(string(raw))
 		}
 	}
 }

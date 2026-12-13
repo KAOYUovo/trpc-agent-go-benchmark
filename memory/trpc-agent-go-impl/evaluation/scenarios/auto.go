@@ -253,15 +253,17 @@ func (e *AutoEvaluator) evaluateQA(
 
 	tu := res.usage
 	return &QAResult{
-		QuestionID: qa.QuestionID,
-		Question:   qa.Question,
-		Category:   qa.Category,
-		Expected:   qa.Answer,
-		Predicted:  predicted,
-		Metrics:    m,
-		LatencyMs:  time.Since(start).Milliseconds(),
-		TokenUsage: &tu,
-		Steps:      res.steps,
+		QuestionID:      qa.QuestionID,
+		Question:        qa.Question,
+		Category:        qa.Category,
+		Expected:        qa.Answer,
+		Predicted:       predicted,
+		Metrics:         m,
+		LatencyMs:       time.Since(start).Milliseconds(),
+		TokenUsage:      &tu,
+		Steps:           res.steps,
+		AnswerMaxTokens: autoQAMaxTokens,
+		FinishReason:    res.finishReason,
 	}, nil
 }
 
@@ -269,12 +271,13 @@ func qaResultFromError(qa dataset.QAItem, err error) *QAResult {
 	_ = err
 	m := metrics.QAMetrics{F1: 0, BLEU: 0}
 	return &QAResult{
-		QuestionID: qa.QuestionID,
-		Question:   qa.Question,
-		Category:   qa.Category,
-		Expected:   qa.Answer,
-		Predicted:  "", // Execution errors must never earn refusal credit.
-		Metrics:    m,
+		QuestionID:      qa.QuestionID,
+		Question:        qa.Question,
+		Category:        qa.Category,
+		Expected:        qa.Answer,
+		AnswerMaxTokens: autoQAMaxTokens,
+		Predicted:       "", // Execution errors must never earn refusal credit.
+		Metrics:         m,
 	}
 }
 

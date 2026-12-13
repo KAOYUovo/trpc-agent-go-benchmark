@@ -91,17 +91,19 @@ func DefaultConfig() Config {
 
 // QAResult holds the result of a single QA evaluation.
 type QAResult struct {
-	QuestionID    string              `json:"question_id"`
-	Question      string              `json:"question"`
-	Category      string              `json:"category"`
-	Expected      string              `json:"expected"`
-	Predicted     string              `json:"predicted"`
-	Metrics       metrics.QAMetrics   `json:"metrics"`
-	LatencyMs     int64               `json:"latency_ms"`
-	TokensUsed    int                 `json:"tokens_used,omitempty"`
-	TokenUsage    *TokenUsage         `json:"token_usage,omitempty"`
-	Steps         []StepTrace         `json:"steps,omitempty"`
-	SessionRecall *SessionRecallTrace `json:"session_recall,omitempty"`
+	AnswerMaxTokens int                 `json:"answer_max_tokens,omitempty"`
+	FinishReason    string              `json:"finish_reason,omitempty"`
+	QuestionID      string              `json:"question_id"`
+	Question        string              `json:"question"`
+	Category        string              `json:"category"`
+	Expected        string              `json:"expected"`
+	Predicted       string              `json:"predicted"`
+	Metrics         metrics.QAMetrics   `json:"metrics"`
+	LatencyMs       int64               `json:"latency_ms"`
+	TokensUsed      int                 `json:"tokens_used,omitempty"`
+	TokenUsage      *TokenUsage         `json:"token_usage,omitempty"`
+	Steps           []StepTrace         `json:"steps,omitempty"`
+	SessionRecall   *SessionRecallTrace `json:"session_recall,omitempty"`
 }
 
 // SessionRecallTrace records the query-time session recall

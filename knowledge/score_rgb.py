@@ -6,7 +6,7 @@ The base subset uses the authors' refined data already packaged in CI.
 import json
 import random
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
@@ -56,12 +56,52 @@ def run_case(case):
     row, mode = case
     docs = "\n".join(passages(row, mode))
     prompt = "文档：\n%s \n\n问题：\n%s" % (docs, row["query"])
-    response = requests.post("http://127.0.0.1:8765/answer",
-                             json={"question": prompt, "rgb_controlled": True}, timeout=300)
-    response.raise_for_status()
-    prediction = response.json()["answer"]
-    return {"id": row["id"], "mode": mode, "prediction": prediction,
-            "scores": grade(prediction, row["answer"], mode)}
+    result = {"id": row["id"], "mode": mode}
+    try:
+        response = requests.post("http://127.0.0.1:8765/answer",
+                                 json={"question": prompt, "rgb_controlled": True}, timeout=300)
+        if response.status_code != 200:
+            result["http_status"] = response.status_code
+            reason = "http_error"
+            if response.headers.get("Content-Type", "").startswith("application/json"):
+                code = response.json().get("error_type")
+                if code in {"upstream_timeout", "rate_limited", "access_denied", "context_limit",
+                            "upstream_error", "agent_execution_error", "content_filter"}:
+                    reason = code
+            return dict(result, error=reason)
+        prediction = response.json()["answer"]
+        if not isinstance(prediction, str):
+            return dict(result, error="invalid_response")
+    except requests.Timeout:
+        return dict(result, error="timeout")
+    except requests.RequestException:
+        return dict(result, error="request_failed")
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return dict(result, error="invalid_response")
+    return dict(result, prediction=prediction, scores=grade(prediction, row["answer"], mode))
+
+
+def score_cases(cases, output):
+    # Journal each completed call before waiting for slower requests. A rerun
+    # of this shard only needs to fill holes, including earlier HTTP errors.
+    failures = 0
+    completed = set()
+    if output.exists():
+        for line in output.read_text(encoding="utf-8").splitlines():
+            result = json.loads(line)
+            if "scores" in result:
+                completed.add((result["id"], result["mode"]))
+    with output.open("a", encoding="utf-8") as stream, ThreadPoolExecutor(max_workers=5) as pool:
+        pending = [pool.submit(run_case, (row, mode)) for row, mode in cases
+                   if (row["id"], mode) not in completed]
+        for future in as_completed(pending):
+            result = future.result()
+            stream.write(json.dumps(result, ensure_ascii=False) + "\n")
+            stream.flush()
+            if "error" in result:
+                failures += 1
+                print("RGB", result, file=sys.stderr, flush=True)
+    return failures
 
 
 def main(subset, offset, limit, output):
@@ -71,9 +111,10 @@ def main(subset, offset, limit, output):
     source = Path(__file__).parent / "dataset" / "rgb" / "rgb_data" / (filename + ".json")
     rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()]
     cases = [(row, mode) for row in rows[offset:offset+limit] for mode in modes]
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        results = list(pool.map(run_case, cases))
-    output.write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
+    print("RGB subset=%s offset=%d limit=%d" % (subset, offset, limit), flush=True)
+    failures = score_cases(cases, output)
+    if failures:
+        raise SystemExit("RGB: %d controlled calls failed" % failures)
 
 
 if __name__ == "__main__":

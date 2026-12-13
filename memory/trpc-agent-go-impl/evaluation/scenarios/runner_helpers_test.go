@@ -95,3 +95,18 @@ func TestCollectFinalTextAndUsage_WaitsForRunnerCompletion(t *testing.T) {
 		t.Fatal("timed out waiting for runner completion")
 	}
 }
+
+func TestEmptyAssistantRecordsFinishReason(t *testing.T) {
+	ch := make(chan *event.Event, 1)
+	reason := "length"
+	ch <- event.NewResponseEvent("invocation", "author", &model.Response{
+		Done:    true,
+		Choices: []model.Choice{{Message: model.NewAssistantMessage(""), FinishReason: &reason}},
+		Usage:   &model.Usage{CompletionTokens: autoQAMaxTokens},
+	})
+	close(ch)
+	res, err := collectFinalTextAndUsage(ch)
+	if err != nil || res.finishReason != reason || res.text != "" || res.usage.CompletionTokens != autoQAMaxTokens {
+		t.Fatalf("empty response: %+v, err: %v", res, err)
+	}
+}

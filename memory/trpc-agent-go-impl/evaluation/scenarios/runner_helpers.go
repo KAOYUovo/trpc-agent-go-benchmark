@@ -453,9 +453,10 @@ type StepTrace struct {
 
 // collectResult holds the output of collecting events from a runner.
 type collectResult struct {
-	text  string
-	usage TokenUsage
-	steps []StepTrace
+	finishReason string
+	text         string
+	usage        TokenUsage
+	steps        []StepTrace
 }
 
 func collectFinalTextAndUsage(
@@ -527,6 +528,10 @@ func collectFinalTextAndUsage(
 								Result: content,
 							})
 					}
+				}
+				// The last non-tool completion may have no visible text.
+				if msg.Role == model.RoleAssistant && len(msg.ToolCalls) == 0 && ev.Response.Choices[0].FinishReason != nil {
+					res.finishReason = *ev.Response.Choices[0].FinishReason
 				}
 				// Final assistant text.
 				if msg.Role == model.RoleAssistant &&

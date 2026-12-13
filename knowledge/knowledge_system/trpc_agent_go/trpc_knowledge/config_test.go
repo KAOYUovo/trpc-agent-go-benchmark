@@ -102,27 +102,28 @@ func TestEndpointIdentityIsSecretFreeAndPathSensitive(t *testing.T) {
 	}
 }
 
-func TestResolveEmbeddingClientConfigIsolatesLegacy(t *testing.T) {
+func TestResolveEmbeddingClientConfigSharesOverridesButIsolatesHeaders(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "legacy-key")
 	t.Setenv("OPENAI_BASE_URL", "https://legacy.example/v1")
 	t.Setenv("EMBEDDING_MODEL", "bge-m3")
+	t.Setenv("EMBEDDING_DIMENSIONS", "1536")
 	t.Setenv("EMBEDDING_API_KEY", "embedding-key")
 	t.Setenv("EMBEDDING_BASE_URL", "https://embedding.example/v1")
 	t.Setenv("EMBEDDING_SMG_ROUTING_KEY", "embedding-route")
 	t.Setenv("EMBEDDING_SMG_AGENT_NAME", "embedding-agent")
 
 	legacy := resolveEmbeddingClientConfig(false)
-	if legacy.model != defaultEmbeddingModel ||
-		legacy.dimensions != benchmarkEmbeddingDims ||
-		legacy.apiKey != "legacy-key" ||
-		legacy.baseURL != "https://legacy.example/v1" ||
+	if legacy.model != "bge-m3" ||
+		legacy.dimensions != 1536 ||
+		legacy.apiKey != "embedding-key" ||
+		legacy.baseURL != "https://embedding.example/v1" ||
 		legacy.experiment || len(legacy.headers) != 0 {
 		t.Fatalf("legacy embedding config = %#v", legacy)
 	}
 
 	experiment := resolveEmbeddingClientConfig(true)
 	if experiment.model != "bge-m3" ||
-		experiment.dimensions != benchmarkEmbeddingDims ||
+		experiment.dimensions != 1536 ||
 		experiment.apiKey != "embedding-key" ||
 		experiment.baseURL != "https://embedding.example/v1" ||
 		!experiment.experiment ||
@@ -139,7 +140,7 @@ func TestResolveEmbeddingClientConfigIsolatesLegacy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewKnowledgeService() error = %v", err)
 	}
-	if svc.embeddingModel != defaultEmbeddingModel || svc.isExperimentLane() {
+	if svc.embeddingModel != "bge-m3" || svc.isExperimentLane() {
 		t.Fatalf(
 			"legacy service embedding model/lane = %q/%v",
 			svc.embeddingModel,

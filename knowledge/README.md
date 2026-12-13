@@ -155,8 +155,10 @@ The English portion includes 3 subsets with different QA characteristics:
 | **en_int** | 100 | Information integration | Queries whose answers require combining facts from **multiple** positive passages. The answer is scattered across several documents. |
 | **en_fact** | 100 | Counterfactual robustness | Queries with both correct `positive` passages and `positive_wrong` passages that contain **altered facts** (e.g., replacing "Facebook" with "Apple"). |
 
-> **Important: How we use RGB differs from the original paper.** In the original RGB evaluation, pre-selected positive + negative passages are directly concatenated and fed to the LLM as context. In our evaluation, we load `positive`, `negative`, and `positive_wrong` passages (when present) into each framework's knowledge base as documents, and let the framework perform its own retrieval + generation pipeline end-to-end. This means the knowledge base contains relevant information, noise, and counterfactual interference simultaneously, which is closer to a real-world RAG retrieval environment.
->
+For the Chinese controlled benchmark, start the local Knowledge service and put the RGB data in `dataset/rgb/rgb_data`. Run `python score_rgb.py zh 0 100 rgb.jsonl` to score one shard. Each completed request records the question ID, mode and either a verdict or a safe error category. Reuse the output file only for the same shard and configuration to skip already scored cases. Use a fresh file for a new run.
+
+The separate retrieval evaluation in `main.py` records individual scores in `sample_debug[].scores`. Failed requests and invalid scores are excluded from valid assessment counts.
+
 > **Loading strategy (consistent with code):**
 > - **Document source**: Original JSON files from `en / en_int / en_fact` subsets.
 > - **Loading scope**: For each sample, all three passage types — `positive`, `negative`, `positive_wrong` — are loaded (when the field exists).

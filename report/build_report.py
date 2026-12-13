@@ -6,13 +6,16 @@ Inputs are pipeline ZIP files, or the extracted ``*-final.zip`` / ``go-benchmark
 
     <results-dir>/<zip-stem>/<files inside the zip>
 
-Optionally a ``scorecard.json`` from the previous build is used for deltas.
+For the nine-benchmark report, pass ``--meta suite=core-9``. Missing
+selected archives remain visible. Optionally pass the prior build's
+``scorecard.json`` with ``--previous`` for comparable deltas.
 
 Requires only the Python standard library and stays compatible with
 Python 3.6 (tlinux3_ci system python).
 """
 
 import argparse
+from datetime import datetime, timedelta
 import html
 import json
 import math
@@ -238,6 +241,10 @@ def collect_go(c):
             c.score("toolsearch", "mode_" + mode, mode + " 通过率", m.get("score"), 1,
                     "工具调用轨迹", headline=True, n=m.get("total"), unit="%", passed=m.get("passed"))
         issues = []
+        if total and all(isinstance(m.get("passed"), int) for m in modes.values()):
+            passed = sum(m["passed"] for m in modes.values())
+            c.score("toolsearch", "sessions", "会话通过率", passed / total, 1, "工具调用轨迹",
+                    unit="%", n=total, passed=passed)
         if len(modes) < 4:
             issues.append("只拿到 %d/4 个模式" % len(modes))
         status = coverage_status(all((modes.get(k) or {}).get("total") for k in ("none", "keyword", "embedding", "dispatch")))
@@ -249,14 +256,15 @@ def collect_go(c):
 
     ab = benches.get("activationbench") or {}
     if ab and ab.get("status") != "missing":
-        c.score("activationbench", "static", "静态全量挂载", ab.get("static_pass_rate"), 1, "ActivationBench 通过率", headline=True, unit="%")
+        trials = (ab.get("tasks") or 0) * (ab.get("runs") or 0) or None
+        c.score("activationbench", "static", "静态全量挂载", ab.get("static_pass_rate"), 1, "ActivationBench 通过率", headline=True, n=trials, unit="%")
         c.score("activationbench", "dynamic", "动态按需激活", ab.get("dynamic_pass_rate"), 1,
-                "ActivationBench 通过率", headline=True, n=ab.get("tasks"), unit="%")
+                "ActivationBench 通过率", headline=True, n=trials, unit="%")
         c.eff("activationbench", "dynamic_tokens", "ActivationBench 动态激活 token", ab.get("dynamic_tokens"), "tokens", False)
         c.eff("activationbench", "static_tokens", "ActivationBench 静态挂载 token", ab.get("static_tokens"), "tokens", False)
         c.bench("activationbench", "ActivationBench", "tool_use", coverage_status(ab.get("static_pass_rate") is not None and ab.get("dynamic_pass_rate") is not None), n=ab.get("tasks"),
                 coverage="%s 题 × %s 轮" % (ab.get("tasks"), ab.get("runs")),
-                counts=[outcome_counts(c, ["activationbench." + k], "次", group=label)
+                counts=[outcome_counts(c, ["activationbench." + k], "次", expected=trials, group=label)
                         for k, label in (("static", "静态"), ("dynamic", "动态"))])
     else:
         c.bench("activationbench", "ActivationBench", "tool_use", "missing")
@@ -335,7 +343,8 @@ def collect_tau(c):
             c.benchmarks[-1]["scorer"] = "tau2.compute_metrics"
             c.benchmarks[-1]["note"] = "官方平均奖励按模拟统计。pass^k 先逐任务计算连续 k 次全过的概率，再对任务取平均。排除基础设施错误。"
         c.benchmarks[-1]["error_count"] = d.get("error_count")
-        c.benchmarks[-1]["valid_simulations"] = valid
+        c.benchmarks[-1].update(valid_simulations=valid, scored_tasks=d.get("scored_tasks"), expected_tasks=d.get("expected_tasks"),
+                                infra_error_count=d.get("infra_error_count"))
 
 
 def collect_knowledge(c):
@@ -359,18 +368,23 @@ def collect_knowledge(c):
                     c.score(bid, key, name, stat["passed"] / total, 1, "RGB 受控材料",
                             headline=key in PRIMARY_METRICS[bid], unit="%", n=total, passed=stat["passed"])
             for key in RAG_PRIMARY:
+                valid = sum(shard_counts.get(key, {}).values()) if d.get("retrieval_graded") is not None else None
                 c.score(bid, key, "RAGAS " + RAGAS_LABEL[key], metrics.get(key), 1, "端到端检索",
-                        n=n, metric_shards=shard_counts.get(key))
+                        n=valid, metric_shards=shard_counts.get(key))
             runs = d.get("controlled_runs", 0)
-            issues = [] if runs == 800 else ["受控材料问答不完整，不能用 RAGAS 代替官方成绩"]
+            graded = d.get("controlled_graded", runs)
+            issues = [] if graded == 800 else ["受控材料问答不完整，不能用 RAGAS 代替官方成绩"]
             if n != 500:
                 issues.append("辅助检索链路仅运行 %s/500 题" % n)
             if d.get("errors"):
                 issues.append("检索链路报错 %d 条" % d["errors"])
-            c.bench(bid, label, "rag", coverage_status(d.get("coverage_ok") and runs == 800),
-                    n=runs, coverage="%s/800 次" % runs, issues=issues,
-                    counts=[sample_counts(runs, runs, "次", 800, "受控问答"), sample_counts(n, None, "题", 500, "检索")],
+            c.bench(bid, label, "rag", coverage_status(d.get("coverage_ok") and graded == 800),
+                    n=runs, coverage="%s/800 次" % graded, issues=issues,
+                    counts=[sample_counts(runs, graded, "次", 800, "受控问答"),
+                            sample_counts(n, d.get("retrieval_graded"), "题", 500, "检索")],
                     note="300 题分别测抗噪和拒答，另各 100 题测整合和反事实。检索链路单独使用 RAGAS 诊断。")
+            c.benchmarks[-1].update(sample_ids=d.get("sample_ids"), controlled_failures=d.get("controlled_failures", []),
+                                    shards=d.get("shards", {}), retrieval_errors=d.get("errors"))
             continue
         incomplete = [key for key, counts in sorted(shard_counts.items()) if sum(counts.values()) < n]
         for key, value in sorted(metrics.items()):
@@ -407,6 +421,10 @@ def collect_memory(c):
             coverage="%s/%s 题" % (n, d.get("expected_questions")),
             counts=[sample_counts(n, d.get("graded_questions"), "题", d.get("expected_questions"))],
             note="空回答 %d 题" % d["empty_answers"] if d.get("empty_answers") is not None else None)
+    for key in ("empty_answers", "answer_max_tokens", "empty_at_limit", "empty_known_usage",
+                "empty_finish_reasons", "sample_ids"):
+        if key in d:
+            c.benchmarks[-1][key] = d[key]
 
 
 def collect_summary(c):
@@ -441,15 +459,20 @@ def collect_summary(c):
                 n = agg.get("graded_count")
                 c.score(bid, "accuracy_" + mode, name + " Judge 准确率", agg.get("accuracy"), 1,
                         "LongMemEval", headline=(mode == "summary"), unit="%", n=n, passed=agg.get("correct_count"))
-                c.eff(bid, "tokens_" + mode, "LongMemEval " + name + " 平均 token", agg.get("avg_total_tokens"), "tokens", False)
-                c.eff(bid, "savings_" + mode, "LongMemEval " + name + " 输入 token 节省", agg.get("prompt_savings_vs_long"), "%", True)
+                c.eff(bid, "tokens_" + mode, "LongMemEval " + name + " 末次调用平均 Token", agg.get("avg_total_tokens"), "tokens", False)
+                c.eff(bid, "savings_" + mode, "LongMemEval " + name + " 末次调用输入 Token 节省", agg.get("prompt_savings_vs_long"), "%", True)
                 counts.append(sample_counts(d.get("cases"), n, "题", d.get("expected_cases"), name))
             issues = ["未取得判定 %d 次" % d["errors"]] if d.get("errors") else []
             c.bench(bid, label, "context", coverage_status(d.get("coverage_ok") and not issues and
                     (d.get("summary") or {}).get("accuracy") is not None), n=d.get("cases"),
                     coverage=d.get("question_types"), issues=issues, counts=counts,
-                    note="裁判模型为 %s。摘要准确率计入维度，完整历史和按需回查用于对照。" % (d.get("judge_model") or "未记录"))
-            c.benchmarks[-1]["scorer"] = d.get("judge_model")
+                    note="裁判模型为 %s。普通摘要准确率作为主指标，完整历史和摘要加回查用于对照。" % (d.get("judge_model") or "未记录"))
+            b = c.benchmarks[-1]
+            b.update(scorer=d.get("judge_model"), judge_max_tokens=d.get("judge_max_tokens"),
+                     answers=d.get("answers"), paired=d.get("paired"), sample_ids=d.get("sample_ids"),
+                     judge_finish_reasons=d.get("judge_finish_reasons"),
+                     judge_completion_tokens=d.get("judge_completion_tokens"), ungraded=d.get("ungraded", []),
+                     missing_by_mode={mode: (d.get(mode) or {}).get("missing", {}) for mode in LME_MODE})
             continue
         for mode, mode_label in LME_MODE.items():
             agg = d.get(mode) or {}
@@ -484,8 +507,10 @@ def collect_skillcraft(c):
     c.score("skillcraft", "baseline_score", "基线组得分", d.get("baseline_score"), 100, "SkillCraft 得分")
     c.score("skillcraft", "evolution_score", "进化组质量分", d.get("evolution_score"), 100, "SkillCraft 得分",
             n=n, headline=True)
-    c.score("skillcraft", "baseline_pass", "基线组通过率", d.get("baseline_pass_rate"), 100, "SkillCraft 通过率", unit="%")
-    c.score("skillcraft", "evolution_pass", "进化组通过率", d.get("evolution_pass_rate"), 100, "SkillCraft 通过率", unit="%", headline=True, n=n)
+    c.score("skillcraft", "baseline_pass", "基线组通过率", d.get("baseline_pass_rate"), 100, "SkillCraft 通过率",
+            unit="%", n=d.get("expected_tasks"))
+    c.score("skillcraft", "evolution_pass", "进化组通过率", d.get("evolution_pass_rate"), 100, "SkillCraft 通过率",
+            unit="%", headline=True, n=d.get("expected_tasks"))
     gain = d.get("pass_rate_delta")
     if gain is None and d.get("evolution_pass_rate") is not None and d.get("baseline_pass_rate") is not None:
         gain = d["evolution_pass_rate"] - d["baseline_pass_rate"]
@@ -513,7 +538,14 @@ def collect_skillcraft(c):
                     for arm, label in SKILLCRAFT_ARMS])
 
     bench = c.benchmarks[-1]
-    bench.update(arm_counts=counts, case_diagnostics=diagnostics)
+    costs = d.get("token_usage") or {}
+    bench.update(arm_counts=counts, case_diagnostics=diagnostics, token_usage=costs)
+    for arm, name in SKILLCRAFT_ARMS:
+        usage = costs.get(arm, {})
+        if usage.get("observed") and usage["observed"] == d.get(arm + "_tasks"):
+            c.eff("skillcraft", arm + "_tokens", name + "全链路 Token", usage.get("total"), "tokens", False)
+    if costs.get("evolution", {}).get("observed"):
+        c.eff("skillcraft", "reviewer_tokens", "进化组评审 Token", costs["evolution"].get("reviewer"), "tokens", False)
     if incomplete:
         bench["incomplete_case_diagnostics"] = incomplete
     if any(total.get("ungraded_tasks") for total in counts.values()):
@@ -532,11 +564,11 @@ def collect_gaia(c):
     issues = []
     if d.get("timed_out"):
         issues.append("超时 %d 题" % d["timed_out"])
-    c.bench("gaia", "GAIA", "reasoning", coverage_status(n and d.get("accuracy") is not None and not issues), n=n,
+    c.bench("gaia", "GAIA", "reasoning", coverage_status(n and d.get("accuracy") is not None and d.get("graded_cases") == n), n=n,
             coverage="%s 题（%s）" % (n, d.get("dataset") or "-"), issues=issues,
             counts=[sample_counts(n, d.get("graded_cases"), "题")],
             note="按 GAIA 官方答案匹配规则判分，分数仅适用于所选题集。" if d.get("scorer") else "历史自定义评分")
-    c.benchmarks[-1]["scorer"] = d.get("scorer")
+    c.benchmarks[-1].update(scorer=d.get("scorer"), timed_out=d.get("timed_out"), dataset=d.get("dataset"))
 
 
 SOURCES = {
@@ -680,6 +712,8 @@ def compare_cases(current, previous, meta):
 
 
 def case_series_for_score(mid):
+    if mid == "toolsearch.sessions":
+        return ["toolsearch." + mode for mode in PRIMARY_METRICS["toolsearch"]]
     if mid == "anthropic_skills.agent_pass_rate":
         return ["anthropic_skills.agent_suite"]
     if mid.endswith(".avg_reward") and mid.startswith("tau-"):
@@ -697,7 +731,7 @@ def coverage_mismatch(metric, old, bench, prev_bench, case_groups):
     # Older scorecards retain shard failures and execution errors as issue strings.
     def execution_issues(b):
         prefixes = ("未下载：", "结果无效：", "基础设施错误", "模拟报错", "评估报错", "case 报错",
-                    "超时", "缺失 task", "Agent 评测执行异常")
+                    "缺失 task", "Agent 评测执行异常")
         return sorted(issue for issue in b.get("issues", []) if issue.startswith(prefixes))
 
     if execution_issues(bench) != execution_issues(prev_bench):
@@ -717,6 +751,9 @@ def coverage_mismatch(metric, old, bench, prev_bench, case_groups):
     if metric["id"].endswith(".avg_reward") and "valid_simulations" not in prev_bench:
         # Legacy n counts all runs. Case, shard and error comparisons above still apply.
         prior_n = None
+    if bench["id"] == "knowledge-zh" and metric["id"].split(".")[-1] in RAG_PRIMARY:
+        if bench.get("counts") and prev_bench.get("counts"):
+            return bench["counts"][-1] != prev_bench["counts"][-1]
     if bench["capability"] == "rag":
         # Legacy Knowledge summaries only carry the sample count of the whole bench.
         n = bench.get("n") if n is None else n
@@ -725,8 +762,26 @@ def coverage_mismatch(metric, old, bench, prev_bench, case_groups):
 
 
 def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_run):
-    if bench.get("scorer") != prev_bench.get("scorer"):
+    if run.get("model") != prior_run.get("model"):
+        return "模型不同"
+    if bench.get("sample_ids") != prev_bench.get("sample_ids"):
+        return "题集不同或未记录"
+    if any(bench.get(k) != prev_bench.get(k) for k in ("scorer", "judge_max_tokens", "answer_max_tokens")):
         return "指标口径不同"
+    if bench.get("primary_metric"):
+        if bench.get("scoring_status") != "complete" or prev_bench.get("scoring_status") != "complete":
+            return "评分不完整"
+        if bench["primary_metric"] != prev_bench.get("primary_metric"):
+            return "指标口径不同"
+        revisions = {"memory-locomo": ("locomo_commit",), "gaia": ("gaia_dataset",),
+                     "knowledge-zh": ("embedding_model", "embedding_dimensions"),
+                     "summary-lme": ("embedding_model", "embedding_dimensions"),
+                     "toolsearch": ("embedding_model", "embedding_dimensions")}
+        if any(run.get(k) != prior_run.get(k) for k in revisions.get(bench["id"], ())):
+            return "数据版本或配置不同"
+        if any(case_groups.get(k, {}).get("status") != "compared"
+               for k in case_series_for_score(metric["id"]) if k in CASE_SERIES):
+            return "缺少可配对的用例"
     for key in case_series_for_score(metric["id"]):
         revision = CASE_SERIES.get(key, (None, None, None))[2]
         if revision and (run.get(revision) != prior_run.get(revision) or
@@ -741,7 +796,8 @@ def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_ru
 
 def benchmark_change(bench, metrics, previous_run):
     bid = bench["id"]
-    keys = [bid + "." + suffix for suffix in PRIMARY_METRICS.get(bid, ())]
+    keys = [bench["primary_metric"]] if "primary_metric" in bench else [
+        bid + "." + suffix for suffix in PRIMARY_METRICS.get(bid, ())]
     primary = [metrics.get(key, {}) for key in keys]
     reason = None
     delta = None
@@ -774,15 +830,262 @@ def dimension_changes(card):
                        if b["capability"] == cid]
             changes = [b["delta"] for b in benches if b["delta"] is not None]
             delta = round(sum(changes) / len(changes), 10) if changes and len(changes) == len(benches) else None
+            if card.get("core") and len(benches) > 1:
+                delta = None
             dimensions.append({"section": section, "id": cid, "label": label, "benchmarks": benches,
                                "comparable": len(changes), "delta": delta})
     return dimensions
 
 
+# The core pipeline selects seven input archives. Choose a named measurement
+# for each bar, never a mean of scores with unrelated denominators.
+CORE_INPUTS = {"go-benchmarks-report", "tau-final", "gaia", "knowledge-zh-final",
+               "memory-final", "summary-lme-final", "skillcraft-final"}
+CORE = {
+    "toolsearch": ("sessions", "工具搜索", "会话通过率", "会话"),
+    "activationbench": ("dynamic", "动态激活", "任务通过率", "次执行"),
+    "anthropic_skills": ("agent_pass_rate", "技能执行", "用例通过率", "Agent 任务"),
+    "knowledge-zh": ("noise", "RGB 中文", "受控抗噪准确率", "受控问答"),
+    "memory-locomo": ("official_score", "LoCoMo", "QA 均分", "问题"),
+    "summary-lme": ("accuracy_summary", "上下文压缩", "摘要准确率", "判定"),
+    "skillcraft": ("evolution_pass", "SkillCraft", "进化组通过率", "验收"),
+    "tau-retail": ("pass_hat_1", "τ² Retail", "Pass^1", "次模拟"),
+    "gaia": ("accuracy", "GAIA", "准确率", "任务"),
+}
+SCORING = {"complete": "评分完整", "partial": "部分有效", "blocked": "待补评"}
+MODE_NAMES = {"none": "全量挂载", "keyword": "关键词", "embedding": "向量", "dispatch": "统一调用"}
+LME_NAMES = {"long_context": "完整历史", "summary": "普通摘要", "summary_ondemand": "摘要加回查"}
+
+
+def verdict_counts(index):
+    return {"passed": sum(x is True for x in index.values()),
+            "graded": sum(x is not None for x in index.values()), "total": len(index)}
+
+
+def count_total(values):
+    return sum(values) if values and None not in values else None
+
+
+def prepare_core(c, benches):
+    metrics = {m["id"]: m for m in c.metrics}
+    cases = {key: index_case_rows(rows) for key, rows in c.case_outcomes.items()}
+    for bid, b in benches.items():
+        key = bid + "." + CORE[bid][0]
+        b["primary_metric"] = key
+        if bid == "tau-retail":
+            b["label"] = "τ² Retail"
+        # Controlled RGB and retrieval are two different experiments.
+        counts = b["counts"][:1] if bid == "knowledge-zh" else b["counts"]
+        ran = [x["run_count"] for x in counts]
+        plan = [x["expected_count"] if x["expected_count"] is not None else x["run_count"] for x in counts]
+        graded = [x["graded_count"] for x in counts]
+        b["coverage_counts"] = {"ran": count_total(ran), "graded": count_total(graded), "planned": count_total(plan)}
+        complete = b["status"] == "ok" and bool(count_total(plan)) and graded == ran == plan
+        if bid == "knowledge-zh":
+            complete = complete and all(bid + "." + k in metrics for k in PRIMARY_METRICS[bid])
+        if bid == "summary-lme":
+            complete = (complete and len(counts) == 3 and b.get("paired") == counts[0]["expected_count"]
+                        and all(bid + ".accuracy_" + k in metrics for k in LME_MODE))
+        if bid == "activationbench":
+            arms = [cases.get(bid + "." + k, {}) for k in ("static", "dynamic")]
+            b["groups"] = {name: verdict_counts(arm) for name, arm in zip(("static", "dynamic"), arms)}
+            complete = complete and arms[0].keys() == arms[1].keys() and "activationbench.static" in metrics
+        if bid == "anthropic_skills":
+            rows = cases.get("anthropic_skills.agent_suite", {})
+            b["groups"] = {g: verdict_counts({cid: v for (cid, group), v in rows.items() if group == g})
+                           for g in sorted({group for _, group in rows})}
+        if bid == "skillcraft":
+            left, right = [cases.get("skillcraft." + arm + "_pass", {}) for arm, _ in SKILLCRAFT_ARMS]
+            pairs = {"both_pass": [], "both_fail": [], "gained": [], "lost": [], "ungraded": []}
+            for pair in sorted(left.keys() | right.keys()):
+                a, z = left.get(pair), right.get(pair)
+                category = "ungraded" if a is None or z is None else (
+                    "both_pass" if a and z else "gained" if z else "lost" if a else "both_fail")
+                pairs[category].append(pair)
+            b["pairs"] = pairs
+            b["paired"] = sum(len(items) for name, items in pairs.items() if name != "ungraded")
+            complete = complete and bool(plan) and b["paired"] == plan[0]
+        if bid == "tau-retail":
+            trials = cases.get("tau-retail.pass_hat_1", {})
+            b["successful_simulations"] = verdict_counts(trials)["passed"] if trials else None
+            b["invalid_tasks"] = sorted({cid for (cid, _), result in trials.items() if result is None})
+        if key not in metrics or not count_total(graded) or (not complete and bid in ("summary-lme", "knowledge-zh")):
+            b["scoring_status"] = "blocked"
+        else:
+            b["scoring_status"] = "complete" if complete else "partial"
+    for m in c.metrics:
+        b = benches[m["bench"]]
+        m["headline"] = m["id"] == b["primary_metric"] and b["scoring_status"] != "blocked"
+
+
+def number(n):
+    return "{:,}".format(n) if n is not None else "未记录"
+
+
+def fraction(a, b):
+    return "%s / %s" % (number(a), number(b)) if None not in (a, b) else "未记录"
+
+
+def percent(value):
+    if value is None:
+        return "—"
+    return ("%.0f%%" if value in (0, 100) else "%.2f%%") % value
+
+
+def rate_change(new, old):
+    if new is None or old is None or not old:
+        return None
+    return (new - old) * 100 / old
+
+
+def chart_value(metric, field="value"):
+    v = metric.get(field)
+    if v is None:
+        return "—"
+    if metric["bench"] == "memory-locomo":
+        return "%.3f" % v
+    return percent(v * 100 / metric["scale"])
+
+
+def core_overview(card):
+    metrics = metric_lookup(card)
+    for b in card["benchmarks"]:
+        m = metrics.get(b["primary_metric"], {})
+        score = m.get("value") if b["scoring_status"] != "blocked" else None
+        previous = m.get("prev") if score is not None and m.get("delta") is not None else None
+        b["overview"] = {"metric": b["primary_metric"], "label": CORE[b["id"]][2],
+                         "value": score, "scale": m.get("scale"), "unit": m.get("unit"),
+                         "previous": previous, "delta": m.get("delta") if previous is not None else None,
+                         "display": chart_value(m) if score is not None else "待补评"}
+    benches = bench_lookup(card)
+    ab, sk = benches["activationbench"], benches["skillcraft"]
+
+    def group_delta(b, left, right):
+        old, new = (metrics.get(b["id"] + "." + name, {}).get("value") for name in (left, right))
+        return new - old if old is not None and new is not None else None
+
+    if ab["scoring_status"] == "complete":
+        ab["pass_change_pp"] = group_delta(ab, "static", "dynamic")
+        ab["token_change_percent"] = rate_change(metrics.get("activationbench.dynamic_tokens", {}).get("value"),
+                                                 metrics.get("activationbench.static_tokens", {}).get("value"))
+    if sk["counts"]:
+        expected = sk["counts"][0]["expected_count"]
+        usage = sk.get("token_usage", {})
+        if expected and all(c["run_count"] == expected for c in sk["counts"]) and (
+                sk["paired"] + len(sk["pairs"]["ungraded"]) == expected):
+            sk["quality_change"] = group_delta(sk, "baseline_score", "evolution_score")
+            if all(usage.get(arm, {}).get("observed") == expected and "total" in usage[arm]
+                   and "passed_tasks" in sk["arm_counts"].get(arm, {}) for arm, _ in SKILLCRAFT_ARMS):
+                sk["token_change_percent"] = rate_change(usage["evolution"]["total"], usage["baseline"]["total"])
+
+
+def core_conclusions(card):
+    benches = bench_lookup(card)
+    metrics = metric_lookup(card)
+    counts = {k: sum(b["scoring_status"] == k for b in benches.values()) for k in SCORING}
+    blocked = [b["label"] for b in benches.values() if b["scoring_status"] == "blocked"]
+    baseline = card.get("baseline") or {}
+    previous = card.get("previous_run")
+    comparable = [metrics[b["primary_metric"]] for b in benches.values() if b["overview"]["delta"] is not None]
+
+    def points(m):
+        return m["delta"] * 100 / m["scale"]
+
+    comparable.sort(key=points)
+    down = [m for m in comparable if points(m) < 0]
+    up = [m for m in reversed(comparable) if points(m) > 0]
+    if previous:
+        verdict = "与基线 #%s 相比，%d 项主指标可比。" % (previous.get("build_num") or "—", len(comparable))
+        for group, label in ((down, "下降最多"), (up, "提升最多")):
+            if group:
+                m = group[0]
+                change = ("%+.3f" % m["delta"] if m["bench"] == "memory-locomo" else "%+.2f 个百分点" % points(m))
+                verdict += "%s的是 %s，%s → %s（%s）。" % (label, benches[m["bench"]]["label"],
+                                                            chart_value(m, "prev"), chart_value(m), change)
+        if comparable and not down and not up:
+            verdict += "可比项成绩均与基线持平。"
+        if not comparable:
+            verdict += "评分覆盖、题集或指标口径不一致，暂不判断版本变化。"
+    else:
+        if baseline.get("requested_build") or baseline.get("candidate_build"):
+            verdict = baseline_text(baseline)
+        elif str(card["run"].get("build_num")) == "1":
+            verdict = "首次评测，没有可比的历史基线。"
+        else:
+            verdict = "没有可比的历史基线，本次只展示实测结果。"
+            if baseline.get("reason"):
+                verdict += baseline["reason"]
+        if blocked:
+            verdict += "建议先补齐 %s，再建立版本基线。" % (" 和 ".join(blocked) if len(blocked) <= 2 else "%d 项缺评" % len(blocked))
+    gains, attention, actions = [], [], []
+    ab = benches["activationbench"]
+    cost = ab.get("token_change_percent")
+    if cost is not None and ab.get("pass_change_pp") is not None:
+        quality = ab["pass_change_pp"]
+        text = "动态激活比静态挂载%s，任务通过率 %s。" % (
+            ("%s %.2f%% 的 Token" % ("少用" if cost < 0 else "多用", abs(cost))) if cost else "Token 用量相同",
+            "%s → %s" % tuple(percent(metrics["activationbench." + k]["value"]) for k in ("static", "dynamic")))
+        (gains if quality >= 0 and cost <= 0 and (quality or cost) else attention).append(text)
+    sk = benches["skillcraft"]
+    cost = sk.get("token_change_percent")
+    if cost is not None:
+        a, z = [sk["arm_counts"][k]["passed_tasks"] for k, _ in SKILLCRAFT_ARMS]
+        total = sk["counts"][0]["expected_count"]
+        text = "技能进化%s，%s。" % (
+            ("%s %.2f%% 的 Token" % ("少用" if cost < 0 else "多用", abs(cost))) if cost else "Token 用量持平",
+            "两组均通过 %d/%d 题" % (a, total) if a == z else "通过数 %d/%d → %d/%d" % (a, total, z, total))
+        (gains if z > a and sk["scoring_status"] == "complete" else attention).append(text)
+    grouped = benches["anthropic_skills"]["groups"].get("composed")
+    if grouped and grouped["graded"] and grouped["passed"] < grouped["graded"]:
+        attention.append("Anthropic Skills 组合题通过 %d/%d。" % (grouped["passed"], grouped["graded"]))
+    lme = benches["summary-lme"]
+    if lme["scoring_status"] == "complete":
+        scores = [metrics["summary-lme.accuracy_" + mode]["value"] for mode in LME_MODE]
+        if scores[1] < scores[0]:
+            attention.append("普通摘要 %s，摘要加回查 %s。" % (percent(scores[1]), percent(scores[2])))
+    rgb = benches["knowledge-zh"]
+    if rgb["scoring_status"] == "blocked":
+        missing = bad_shards(rgb)
+        actions.append("排查 RGB 中文并补跑%s。" % (" %d 个分片" % len(missing) if missing else "缺失题目"))
+    if lme["scoring_status"] == "blocked":
+        empty = sum(group.get("empty", 0) for group in lme.get("missing_by_mode", {}).values())
+        if empty:
+            actions.append("LongMemEval 有 %d 次裁判空答，可用原回答重判。" % empty)
+        elif lme.get("answers") and lme.get("answers") == lme["coverage_counts"]["planned"]:
+            actions.append("用原回答重判 LongMemEval，统一裁判配置。")
+        else:
+            actions.append("补齐 LongMemEval 缺失的回答和判定。")
+    if blocked and not actions:
+        actions.append("补齐%s的评测结果。" % "、".join(blocked[:2]))
+    if not actions and down:
+        actions.append("复查 %s 的下降用例。" % benches[down[0]["bench"]]["label"])
+    if not actions and counts["partial"]:
+        partial = [b["label"] for b in benches.values() if b["scoring_status"] == "partial"]
+        actions.append("核对%s中缺少判定的样本。" % "、".join(partial[:2]))
+    findings = [("功能收益", "".join(gains) or "本次没有可确认的同组收益。"),
+                ("重点关注", "".join(attention) or "查看各项明细中的未通过用例和执行异常。"),
+                ("优先处理", "".join(actions[:2]) or "保留本次评分卡，供后续相同口径的版本比较。")]
+    return {"verdict": verdict, "counts": counts, "comparable": len(comparable),
+            "lines": [line for _, line in findings], "findings": findings,
+            "regressions": [m["id"] for m in down if -points(m) >= card["threshold"]],
+            "improvements": [m["id"] for m in up if points(m) >= card["threshold"]],
+            "problems": [b["id"] for b in benches.values() if b["scoring_status"] != "complete" or b["issues"]],
+            "level": "warn" if blocked or counts["partial"] or down or not comparable else "good"}
+
+
+def bad_shards(bench):
+    shards = bench.get("shards", {})
+    return sorted(set(shards.get("invalid", []) + shards.get("missing", []) +
+                      [r["shard"] for r in bench.get("controlled_failures", [])]))
+
+
 def build_scorecard(results_dir, previous, meta, threshold):
+    core = meta.get("suite") == "core-9"
     c = Collector(results_dir)
     for collect, stems in SOURCES.items():
         for stem in stems:
+            if core and stem not in CORE_INPUTS:
+                continue
             part = Collector(results_dir, stem)
             try:
                 collect(part)
@@ -810,6 +1113,8 @@ def build_scorecard(results_dir, previous, meta, threshold):
                     c.metrics.append(dict(old, value=None, n=None, passed=None))
     case_comparison = compare_cases(c.case_outcomes, previous, meta)
     by_bench = {b["id"]: b for b in c.benchmarks}
+    if core:
+        prepare_core(c, by_bench)
     for m in c.metrics:
         old = prev_metrics.get(m["id"], {})
         prev = old.get("value")
@@ -830,7 +1135,7 @@ def build_scorecard(results_dir, previous, meta, threshold):
         m.pop("coverage_mismatch", None)
         if m["kind"] != "state" and prev is not None and m["value"] is not None:
             reason = None
-            if m["kind"] == "score":
+            if m["kind"] == "score" or core:
                 reason = comparison_reason(m, old, bench, prev_benches.get(m["bench"], {}),
                                            case_comparison["groups"], meta, previous["run"])
             if reason:
@@ -840,14 +1145,24 @@ def build_scorecard(results_dir, previous, meta, threshold):
                 m["delta"] = m["value"] - prev
     card = {"schema": 2, "run": meta, "previous_run": (previous or {}).get("run"),
             "threshold": threshold, "sections": SECTIONS, "benchmarks": c.benchmarks, "metrics": c.metrics}
+    if core:
+        card["core"] = True
+        card["benchmarks"] = [by_bench[k] for k in CORE]
+        comparable = {m["bench"] for m in c.metrics if m["headline"] and m["delta"] is not None}
+        case_comparison["groups"] = {key: g for key, g in case_comparison["groups"].items()
+                                     if key.split(".")[0] in comparable}
     card["case_outcomes"] = c.case_outcomes
     card["case_comparison"] = case_comparison
     card["dimensions"] = dimension_changes(card)
+    if core:
+        core_overview(card)
     card["conclusions"] = conclusions(card)
     return card
 
 
 def conclusions(card):
+    if card.get("core"):
+        return core_conclusions(card)
     th = card["threshold"]
     benches = card["benchmarks"]
     scores = [m for m in card["metrics"] if m["kind"] == "score" and m["headline"]]
@@ -864,7 +1179,7 @@ def conclusions(card):
                           key=lambda m: -m["delta"] / m["scale"])
 
     exclusions = {}
-    for m in scores:
+    for m in card["metrics"]:
         reason = m.get("comparison_reason")
         if reason:
             exclusions[reason] = exclusions.get(reason, 0) + 1
@@ -873,7 +1188,7 @@ def conclusions(card):
     elif regressions:
         verdict, level = "主指标有下降，建议复核", "warn"
     elif partial or any(b.get("scoring_status") == "partial" for b in benches):
-        verdict, level = "整体稳定，有局部问题需关注", "warn"
+        verdict, level = "部分评测缺少有效判定", "warn"
     elif exclusions:
         verdict, level = "部分指标无法对比", "warn"
     elif not has_prev:
@@ -1005,6 +1320,8 @@ def metric_value(m, previous=False):
         return {"passed": "通过", "failed": "失败", "missing": "缺失"}.get(value, value)
     unit = m["unit"]
     if unit == "0–1":
+        if m["id"].startswith("tau-retail.pass_hat_"):
+            return percent(value * 100)
         text = "%.3f" % value
         if m["id"].endswith(".avg_reward"):
             n = m.get("prev_n" if previous else "n")
@@ -1021,13 +1338,15 @@ def metric_value(m, previous=False):
 
 def metric_change(m):
     reason = m.get("comparison_reason")
-    if reason and reason != "覆盖不同":
+    if reason:
         return reason
     if m["value"] is None or m["prev"] is None:
         return "—"
     if m["kind"] == "state":
         return "持平" if m["value"] == m["prev"] else "%s → %s" % (metric_value(m, True), metric_value(m))
     change = m["value"] - m["prev"]
+    if m["id"].startswith("tau-retail.pass_hat_") and m["scale"] == 1:
+        return signed_points(change * 100, 2) + " 个百分点"
     if m["unit"] in ("%", "百分点"):
         return signed_points(change, 2) + " 个百分点"
     if m["unit"] == "分":
@@ -1058,8 +1377,9 @@ a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #3b
 .overview-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .overview-head h2{margin-bottom:4px}
 .overview-head span{font-size:12px;color:#586576}
-.caps{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(126px,1fr);gap:8px;overflow-x:auto;padding:2px 1px 6px;margin:8px 0 14px}
-.cap{display:flex;flex-direction:column;justify-content:space-between;gap:8px;min-width:0;border:1px solid #e5e8ef;border-radius:8px;padding:10px;color:#19395c;text-decoration:none}
+.caps{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(126px,1fr);column-gap:8px;overflow-x:auto;padding:2px 1px 6px;margin:8px 0 14px}
+.cap{display:grid;grid-row:span 4;grid-template-rows:subgrid;min-width:0;border:1px solid #e5e8ef;border-radius:8px;padding:10px;color:#19395c;text-decoration:none}
+.cap>*+*{margin-top:8px}
 .cap:hover,.cap:focus-visible{border-color:#3b6cf6;background:#f6f9ff}
 .cap strong{font-size:13px;line-height:1.45}
 .cap small{color:#647184;font-size:12px}
@@ -1261,6 +1581,8 @@ def count_text(bench, graded):
 
 
 def result_status(bench):
+    if "primary_metric" in bench:
+        return SCORING[bench["scoring_status"]]
     if bench.get("scoring_status") == "partial" and bench["status"] in ("ok", "partial"):
         return "部分有效"
     return STATUS_TEXT[bench["status"]]
@@ -1450,16 +1772,21 @@ def benchmark_detail(card, row, bench, metrics):
     if row["reason"] and card.get("previous_run") is not None:
         notes.append("未纳入维度比较：" + row["reason"])
     p.extend('<p class="note">%s</p>' % esc(item) for item in notes if item)
-    ms = [m for m in metrics if m["kind"] != "efficiency"]
+    ms = [m for m in metrics if card.get("core") or m["kind"] != "efficiency"]
     if ms:
-        p.append('<p class="note">灰柱为基线，蓝柱为本次。每行使用该指标自身的量程。</p>'
-                 '<div class="scroll"><table class="detail-table"><thead><tr><th>指标 / 单位</th><th>基线</th><th>本次</th><th>实测变化</th></tr></thead><tbody>')
+        if card.get("previous_run"):
+            p.append('<p class="note">灰柱为可比基线，蓝柱为本次。每行使用该指标自身的量程。</p>')
+        p.append('<div class="scroll"><table class="detail-table"><thead><tr><th>指标 / 单位</th><th>基线</th><th>本次</th><th>实测变化</th></tr></thead><tbody>')
         for m in ms:
-            label = '%s <small>%s%s</small>' % (esc(m["label"]), esc(m["unit"]),
-                                                ' · 主指标' if m["id"] in row["metrics"] else ' · 辅助指标')
+            role = "主指标" if m["id"] in row["metrics"] else "辅助指标"
+            if bench.get("scoring_status") == "blocked" and m["kind"] == "score":
+                role = "仅已判样本"
+            unit = "%" if m["id"].startswith("tau-retail.pass_hat_") else m["unit"]
+            label = '%s <small>%s · %s</small>' % (esc(m["label"]), esc(unit), role)
             change = metric_change(m)
+            prior = "—" if m.get("comparison_reason") else detail_value(m, True)
             p.append('<tr><td>%s</td><td>%s</td><td>%s</td><td class="%s">%s</td></tr>' %
-                     (label, detail_value(m, True), detail_value(m, False), change_color(change), esc(change)))
+                     (label, prior, detail_value(m, False), change_color(change), esc(change)))
         p.append('</tbody></table></div>')
     if bench["id"] == "anthropic_skills":
         agent = agent_case_details(card)
@@ -1675,33 +2002,667 @@ def overview_section(card, benches, metrics):
     return "".join(p)
 
 
-def report_display_card(card):
-    # Keep execution diagnostics in the scorecard for historical comparability.
-    metrics = metric_lookup(card)
-    benches = []
-    for bench in card["benchmarks"]:
-        issues = [item for item in bench["issues"] if not re.fullmatch(r"基础设施错误 \d+ 次", item)]
-        status = bench["status"]
-        if bench["id"] == "gaia":
-            visible = [item for item in issues if not re.fullmatch(r"超时 \d+ 题", item)]
-            if (visible != issues and not visible and status == "partial" and bench.get("n")
-                    and metrics.get("gaia.accuracy", {}).get("value") is not None):
-                status = "ok"
-            issues = visible
-        benches.append(dict(bench, issues=issues, status=status))
-    def display_row(row, key):
-        if row.get(key) == "覆盖不同":
-            return dict(row, **{key: None})
-        return row
+def show_metric(m, digits=3):
+    if m.get("value") is None:
+        return "—"
+    return fmt(m["value"], m["unit"], digits)
 
-    dimensions = [dict(dim, benchmarks=[display_row(b, "reason") for b in dim["benchmarks"]])
-                  for dim in card["dimensions"]]
-    return dict(card, benchmarks=benches, dimensions=dimensions,
-                metrics=[display_row(m, "comparison_reason") for m in card["metrics"]])
+
+def core_details(b, metrics):
+    """A single set of plain-text facts for HTML and Markdown."""
+    bid = b["id"]
+    headline = b["overview"]["display"]
+    counts = b["coverage_counts"]
+    if not b["counts"]:
+        return ("—", "未取得结果", [], " ".join(b["issues"]) or "本次缺少评测结果，请检查对应制品。")
+
+    def metric(key):
+        return metrics.get(bid + "." + key, {})
+
+    def score(key, digits=3):
+        return show_metric(metric(key), digits)
+
+    def passed(key):
+        m = metric(key)
+        return fraction(m.get("passed"), m.get("n"))
+
+    if bid == "toolsearch":
+        left, right = [], []
+        for mode, label in MODE_NAMES.items():
+            key = "mode_" + mode
+            left.append((label + " · " + mode, passed(key)))
+            for row in b["failure_details"].get(bid + "." + key, []):
+                goal = re.fullmatch(r"在 (.+) 轮选择 (.+) 工具。", row.get("goal", ""))
+                if goal and row.get("reason") == "实际工具：无":
+                    right.append((mode + " · " + goal[1], "未调用 " + goal[2]))
+                else:
+                    right.append((mode + " · " + row["id"], row.get("reason") or "未通过"))
+        sizes = [metric("mode_" + mode).get("n") for mode in MODE_NAMES]
+        hint = "4 种模式，各 %d 组会话" % sizes[0] if sizes[0] and len(set(sizes)) == 1 else b["coverage"]
+        result = passed("sessions") + " 组通过"
+        facts = [("各模式通过会话数", left), ("未通过的会话", right or [("失败记录", "无明细")])]
+        note = "同一会话所有轮次均命中预期工具名才算通过。只检查工具名，未校验参数或候选排名。"
+    elif bid == "activationbench":
+        delta, cost = b.get("pass_change_pp"), b.get("token_change_percent")
+        result = "动态通过率 " + headline
+        hint = "两组覆盖不一致" if delta is None else ("与静态持平" if not delta else
+                "比静态%s %.2f 个百分点" % ("高" if delta > 0 else "低", abs(delta)))
+        left = [(label, fraction(b["groups"][arm]["passed"], b["groups"][arm]["total"]))
+                for arm, label in (("static", "静态挂载"), ("dynamic", "动态激活"))]
+        for arm, name in (("static", "静态"), ("dynamic", "动态")):
+            for row in b["failure_details"].get(bid + "." + arm, [])[:2]:
+                reason = row.get("reason") or "未通过"
+                unexpected = re.search(r"unexpected state changes: (\d+)", reason)
+                left.append((name + "失败 · " + row["id"], unexpected[1] + " 次额外状态变更" if unexpected else reason))
+        right = [("静态挂载", score("static_tokens")), ("动态激活", score("dynamic_tokens"))]
+        if cost is not None:
+            diff = abs(metric("dynamic_tokens")["value"] - metric("static_tokens")["value"])
+            right.append(("节省" if cost < 0 else "增加", "{:,.0f} · {:.2f}%".format(diff, abs(cost))))
+        facts = [(b["coverage"], left), ("模型 Token 合计", right)]
+        note = "按相同任务和重复轮次比较两种挂载方式，Token 变化以静态组总量为分母。"
+    elif bid == "anthropic_skills":
+        groups = b["groups"]
+        left = [("基础工具检查", metric_value(metric("tool_suite")) if metric("tool_suite") else "未记录")]
+        for key, title in (("doc", "文档读取"), ("extra", "指定资料选择"), ("composed", "多技能组合")):
+            g = groups.get(key, {})
+            left.append((title, fraction(g.get("passed"), g.get("total"))))
+        right = []
+        for case in b.get("case_failures", []):
+            if case["group"] == "composed":
+                why = case.get("reason") or "未记录"
+                missing = re.search(r'missing skill execution "([^"]+)"', why)
+                if missing:
+                    why = "缺 " + missing[1] + " 执行记录"
+                elif "no such file or directory" in why:
+                    why = "找不到预期产物"
+                right.append((case["name"], why))
+        result, hint = "Agent 通过率 " + headline, "Agent 合计通过 " + passed("agent_pass_rate")
+        if groups.get("composed", {}).get("total"):
+            result = "组合任务 " + left[-1][1]
+        facts = [("分组通过数", left), ("组合用例失败记录", right or [("失败记录", "无明细")])]
+        note = "主指标统计 Agent 用例。基础工具检查单列，逐题明细区分技能执行记录、产物验收和执行异常。"
+    elif bid == "knowledge-zh":
+        expected = (("noise", "噪声鲁棒性", 300), ("reject", "拒答能力", 300),
+                    ("integrate", "信息整合", 100), ("fact_detection", "错误事实识别", 100))
+        left = []
+        for key, label, total in expected:
+            n = metric(key).get("n") or 0
+            value = passed(key) + " 正确" if n else ""
+            if n < total:
+                value += (" · " if n else "") + "缺 %d 次" % (total - n)
+            left.append((label, value))
+        if metric("fact_correction"):
+            left.append(("识别后的纠错", passed("fact_correction")))
+        retrieval = b["counts"][1]
+        right = [("已运行", fraction(retrieval["run_count"], retrieval["expected_count"]) + " 题"),
+                 ("三项均有效", number(retrieval["graded_count"])),
+                 ("上下文召回 / 忠实度", score("context_recall") + " / " + score("faithfulness")),
+                 ("答案正确性均分", score("answer_correctness"))]
+        bad = bad_shards(b)
+        result = "抗噪准确率 " + headline
+        hint = "%d / %s 个分片需补跑" % (len(bad), b["shards"].get("expected", "—")) if bad else (
+            "%s 次受控判定" % number(counts["graded"]))
+        facts = [("受控问答 · 按子集", left), ("检索问答 · RAGAS", right)]
+        note = ("需补跑 " + "、".join(x.replace("knowledge-shard-", "").replace(".zip", "") for x in bad) + "。") if bad else ""
+        note += "四项受控评测分别计分。柱图取 60% 噪声条件下的准确率，检索诊断单独统计。"
+    elif bid == "memory-locomo":
+        empty, n = b.get("empty_answers"), b.get("n")
+        result = "官方 QA " + headline
+        hint = "空答 %s 题 · %s" % (number(empty), score("empty_rate", 2)) if empty is not None else ""
+        left = []
+        for cat, label in LOCOMO_CATEGORY.items():
+            m = metric("official_" + cat)
+            if m.get("value") is None:
+                continue
+            adversarial = cat == "adversarial"
+            title = label + ("拒答" if adversarial else " F1")
+            left.append(("%s · %s 题" % (title, number(m["n"])), fraction(round(m["value"] * m["n"]), m["n"])
+                         if adversarial else show_metric(m)))
+        right = [("有文本回答", number(n - empty) if empty is not None and n is not None else "未记录"),
+                 ("最终回答为空", number(empty))]
+        if empty and b.get("answer_max_tokens") and b.get("empty_known_usage"):
+            right.append(("空答且用满 %d Token" % b["answer_max_tokens"],
+                          fraction(b["empty_at_limit"], b["empty_known_usage"])))
+        for reason, count in (b.get("empty_finish_reasons") or {}).items():
+            right.append(("空答结束原因 · " + reason, number(count)))
+        facts = [("官方分项", left), ("回答状态", right)]
+        note = "逐题取官方分数的均值。空答按零分计入，用满预算是排查线索，是否截断以结束原因为准。"
+    elif bid == "summary-lme":
+        left, right = [], []
+        missing = {}
+        for mode, label in LME_NAMES.items():
+            key = "accuracy_" + mode
+            m = metric(key)
+            n = m.get("n") or 0
+            correct = passed(key)
+            if b["scoring_status"] == "complete":
+                correct += " · " + chart_value(m)
+            left.append((label, correct if n else "无有效判定"))
+            expected = b["counts"][0]["expected_count"]
+            right.append((label, number(expected - n) if expected is not None else "计划数未记录"))
+            for reason, count in b["missing_by_mode"][mode].items():
+                missing[reason] = missing.get(reason, 0) + count
+        planned = b["counts"][0]["expected_count"]
+        right.append(("三组均有效的题目", fraction(b.get("paired"), planned)))
+        issue_labels = {"empty": "裁判空答", "invalid": "非法判词", "request": "裁判请求失败",
+                        "execution": "执行失败", "ungraded": "无判定"}
+        issues = ["%s %d 次" % (issue_labels[k], missing[k]) for k in issue_labels if missing.get(k)]
+        result = "摘要准确率 " + headline
+        hint = " · ".join(issues) or "三组可配对 %s 题" % number(b.get("paired"))
+        facts = [("已判样本 · 正确 / 有效", left), ("每组 %s 题 · 缺失判定" % number(planned), right)]
+        note = "%s 份回答含文本。裁判预算 %s Token。" % (number(b.get("answers")), number(b.get("judge_max_tokens")))
+        if b["scoring_status"] == "complete":
+            note += "各模式分别构建上下文，准确率差异包含摘要生成的影响。末次调用的 Token 不代表全链路开销。"
+        else:
+            note += "缺判与答错分开统计，补齐裁判结果后再比较三种模式。"
+    elif bid == "skillcraft":
+        plan = b["counts"][0]["expected_count"]
+        arms = [b["arm_counts"].get(k, {}) for k, _ in SKILLCRAFT_ARMS]
+        totals = [a.get("passed_tasks") for a in arms]
+        values = [metric(k + "_pass").get("value") for k, _ in SKILLCRAFT_ARMS]
+        same = values[0] is not None and values[0] == values[1]
+        result = ("两组通过率 " if same else "进化组通过率 ") + headline
+        hint = "各 %s" % fraction(totals[0], plan) if same else " → ".join(fraction(n, plan) for n in totals)
+        pairs = b["pairs"]
+        if pairs["ungraded"]:
+            missing = sum(a.get("ungraded_tasks", 0) for a in arms)
+            hint += " · 缺 %d 次验收" % missing if missing else " · 有未配对任务"
+        left = [("通过数", " → ".join(number(v) for v in totals)),
+                ("平均质量分", score("baseline_score", 2) + " → " + score("evolution_score", 2)),
+                ("全链路 Token", score("baseline_tokens") + " → " + score("evolution_tokens")),
+                ("进化组评审 Token", score("reviewer_tokens"))]
+        costs = [b["token_usage"].get(k, {}) for k, _ in SKILLCRAFT_ARMS]
+        if all(cost.get("observed") == plan and "agent" in cost for cost in costs):
+            left.insert(2, ("Agent Token", " → ".join(number(cost["agent"]) for cost in costs)))
+        if b.get("quality_change") is not None:
+            left.insert(2, ("质量分变化", "%+.2f" % b["quality_change"]))
+        if b.get("token_change_percent") is not None:
+            left.append(("全链路 Token 变化", "%+.2f%%" % b["token_change_percent"]))
+        right = [(label, number(len(pairs[key]))) for key, label in
+                 (("both_pass", "均通过"), ("gained", "失败 → 通过"), ("lost", "通过 → 失败"), ("both_fail", "均失败"))]
+        if pairs["ungraded"]:
+            right.append(("缺少配对判定", "、".join((x + " " + v).strip() for x, v in pairs["ungraded"][:3])))
+        facts = [("基线组 → 进化组", left), ("有双侧验收的 %s 对任务" % number(b["paired"]), right)]
+        note = "通过率以每组计划的 %s 道任务为分母。缺判不算通过，也不参与逐题变化。全链路 Token 含评审开销。" % number(plan)
+    elif bid == "tau-retail":
+        result, hint = "Pass^1 " + headline, "Pass^2 " + chart_value(metric("pass_hat_2"))
+        left = [("有效模拟", number(counts["graded"])), ("成功次数", number(b["successful_simulations"])),
+                ("平均奖励", score("avg_reward", 4)), ("基础设施异常", number(b.get("infra_error_count")))]
+        right = [("Pass^%d" % k, chart_value(metric("pass_hat_%d" % k)))
+                 for k in range(1, 5) if metric("pass_hat_%d" % k)]
+        if b["invalid_tasks"]:
+            right.append(("存在无效运行的题号", "、".join(b["invalid_tasks"])))
+        tasks = b.get("expected_tasks")
+        title = "%s 个已评分任务" % number(b["scored_tasks"])
+        if tasks and counts["planned"] and counts["planned"] % tasks == 0:
+            title = "%d 个任务，每题计划 %d 次" % (tasks, counts["planned"] // tasks)
+        facts = [(title, left), ("按任务统计", right)]
+        note = "排除基础设施异常。先在每个任务的有效模拟中不放回抽取 k 次，计算全部成功的概率，再对符合条件的任务取平均。"
+    else:  # GAIA
+        result, hint = "准确率 " + headline, passed("accuracy") + " 正确"
+        if b.get("timed_out"):
+            hint += " · %d 题超时" % b["timed_out"]
+        left = [("官方规则匹配", passed("accuracy")), ("超时计错", number(b.get("timed_out"))),
+                ("平均耗时", score("avg_time", 1))]
+        right = []
+        for r in b["failure_details"].get("gaia.accuracy", []):
+            right.append((r["id"][:8], " · ".join([r["goal"], r["reason"]])))
+        facts = [(b.get("dataset") or "当前题集", left), ("未通过题目", right or [("失败记录", "无明细")])]
+        note = "按官方规则匹配最终答案，已判失败的超时题保留在分母中。"
+        if b["n"]:
+            note += "每题影响本子集准确率 %.2f 个百分点。" % (100 / b["n"])
+    if b["scoring_status"] == "blocked":
+        result = "—"
+    return result, hint, facts, note
+
+
+CORE_CSS = """
+:root {color-scheme:light dark;background:light-dark(#f3f6fa,#141923)}
+body {margin:0 auto;padding:16px;max-width:1290px}
+@media(max-width:650px){body{padding:0}}
+
+main{
+ --page:light-dark(#f3f6fa,#141923);--paper:light-dark(#fff,#1c2330);
+ --ink:light-dark(#162e4d,#e5edff);--soft:light-dark(#53677e,#afc1d7);--edge:light-dark(#dce4ef,#354359);
+ --quiet:light-dark(#f7f9fc,#222c3c);--brand:light-dark(#205ce2,#8bb5ff);--positive:light-dark(#00765a,#69d8b3);
+ --danger:light-dark(#b23729,#ff9c8d);--caution:light-dark(#955309,#ffc26c);
+ --softblue:light-dark(#edf3ff,#243857);--rose:light-dark(#fff0ee,#44282b);--gold:light-dark(#fff5e1,#3f3021);
+ --mint:light-dark(#e5f7f1,#1a3935);
+ container:bench / inline-size;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+ color:var(--ink);background:var(--page);font-variant-numeric:tabular-nums;letter-spacing:0;
+ border:1px solid var(--edge);border-radius:14px;overflow-wrap:anywhere;
+}
+main *{box-sizing:border-box}
+main :is(h2,h3,p,dl,dt,dd,ul){margin:0;padding:0}
+main .mast{padding:19px 22px 17px;background:var(--paper);border-radius:14px 14px 0 0;border-bottom:1px solid var(--edge)}
+main .brandrow,main .headrow,main .meta,main .statusrow{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+main .logo{flex:none;color:var(--brand)}
+main h2{font-size:20px;font-weight:700;line-height:1.4;color:var(--ink);letter-spacing:-.025em}
+main .chip{border-radius:5px;font-size:12px;line-height:1.65;padding:1px 7px;background:var(--softblue);color:var(--brand);font-weight:550;white-space:nowrap}
+main .meta{color:var(--soft);font-size:12.5px;gap:5px 16px;margin-top:10px}
+main .meta .ok{color:var(--positive);font-weight:600;display:inline-flex;align-items:center;gap:5px}
+main .ok:before,main .state:before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+main .body{padding:16px 20px 14px}
+main .panel{background:var(--paper);border:1px solid var(--edge);border-radius:10px}
+main .t-good{color:var(--positive)}
+main .t-warn{color:var(--caution)}
+main .t-bad{color:var(--danger)}
+main .hint{font-size:12.5px;line-height:1.55;color:var(--soft)}
+main .panel{margin:14px 0 0;overflow:hidden}
+main .headrow{padding:14px 16px;gap:6px 11px;justify-content:space-between}
+main .headrow h3{font-size:15px;line-height:1.4;color:var(--ink);font-weight:650}
+main .headrow small{font-weight:400;color:var(--soft);font-size:12px;margin-left:6px}
+main .cols,main .bench>summary{display:grid;grid-template-columns:1.03fr 1.12fr 1.57fr .96fr 82px 12px;gap:11px;align-items:center;padding:10px 16px}
+main .cols{font-size:12px;font-weight:500;background:var(--quiet);color:var(--soft);padding-block:8px;border-top:1px solid var(--edge)}
+main details{margin:0;border:0;border-radius:0;padding:0;background:var(--paper)}
+main summary{list-style:none;border:0;color:var(--ink);font-weight:400;min-height:48px;margin:0;cursor:pointer}
+main summary::-webkit-details-marker{display:none}
+main summary:focus-visible{outline:2px solid var(--brand);outline-offset:-3px}
+main summary:hover{background:var(--quiet)}
+main .bench>summary{border-top:1px solid var(--edge);font-size:13px;line-height:1.45}
+main summary:after{content:"";width:7px;height:7px;border-right:1.6px solid var(--soft);border-bottom:1.6px solid var(--soft);transform:rotate(-45deg);justify-self:center}
+main details[open]>summary:after{transform:rotate(45deg);border-color:var(--brand)}
+main details[open]>summary{background:var(--softblue)}
+main .domain{color:var(--soft);font-size:12.5px}
+main .name{font-size:13.5px;font-weight:620;line-height:1.38}
+main .result{font-size:14px;font-weight:650;line-height:1.4}
+main summary small{display:block;font-size:12px;color:var(--soft);line-height:1.4;margin:2px 0 0;font-weight:400}
+main .cover{font-size:13px}
+main .state{justify-self:start;display:inline-flex;gap:5px;align-items:center;line-height:1.65;font-size:12px;padding:2px 7px;border-radius:5px;white-space:nowrap;font-weight:500}
+main .state.full{color:var(--positive);background:var(--mint)}
+main .state.part{color:var(--caution);background:var(--gold)}
+main .state.miss{color:var(--danger);background:var(--rose)}
+main .facts{padding:14px 18px 16px;display:grid;align-items:start;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 28px;font-size:13px}
+main .facts h3{font-size:13px;color:var(--brand);font-weight:600;line-height:1.6;margin-bottom:5px}
+main .line{display:flex;align-items:baseline;justify-content:space-between;gap:6px 14px;padding:5px 0;border-bottom:1px solid var(--edge)}
+main .line:last-child{border:0}
+main .line dt{color:var(--soft)}
+main .line dd{text-align:right;font-weight:550}
+main .facts .footline{grid-column:1/-1;padding:8px 12px;background:var(--quiet);border-radius:6px;font-size:12.5px;color:var(--soft)}
+main footer{display:flex;flex-wrap:wrap;gap:6px 16px;justify-content:space-between;font-size:12px;color:var(--soft);margin:12px 2px 0}
+@container bench (max-width:850px){
+ main .body{padding:12px}
+ main .cols,main .bench>summary{grid-template-columns:1.12fr 1.4fr 1fr 82px 12px;gap:9px;padding-inline:13px}
+ main .domain{display:none}
+ main .name:after{display:block;content:attr(data-dim);color:var(--soft);font-weight:400;font-size:11.5px;margin-top:2px}
+}
+@container bench (max-width:640px){
+ main .mast{padding:14px}
+ main h2{font-size:17px}
+  main .body{padding:10px}
+ main .headrow{padding:12px}
+ main .cols{display:none}
+ main .bench>summary{grid-template-columns:1fr auto 13px;grid-template-rows:auto auto;gap:6px 9px;padding:12px}
+ main .bench>summary:after{grid-column:3;grid-row:1}
+ main .name{grid-column:1;grid-row:1}
+ main .name:after{display:none}
+ main .state{grid-column:2;grid-row:1;justify-self:end}
+ main .result{grid-column:1;grid-row:2}
+ main .cover{grid-column:2/4;grid-row:2;justify-self:end;text-align:right;font-size:12px}
+ main .facts{grid-template-columns:minmax(0,1fr);gap:10px;padding:12px}
+ main .hint{font-size:12px}
+}
+main .brief{margin-top:0;padding:16px 19px 17px;border-top:3px solid var(--brand)}
+main .brief .headrow{padding:0}
+main .brief .headrow h3{font-size:16px}
+main .brief .tagline{font-size:14px;font-weight:600;margin:10px 0 11px;line-height:1.55}
+main .brief .statusrow{gap:5px 10px;color:var(--soft);font-size:12px}
+main .brief .statusrow span{display:flex;align-items:center;gap:5px}
+main .brief .statusrow span:before{content:"";background:currentColor;display:inline-block;flex:none;width:6px;height:6px;border-radius:50%}
+main .findings b{white-space:nowrap}
+main .findings>div:first-child b:first-child{color:var(--positive)}
+main .findings .check b:first-child{color:var(--caution)}
+main .findings{display:grid;gap:7px;font-size:13px;line-height:1.65}
+main .findings>div{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:10px;align-items:start}
+main .findings dt{font-size:12px;color:var(--brand);background:var(--softblue);padding:1px 7px;font-weight:550;border-radius:5px}
+main .findings .check dt{color:var(--caution);background:var(--gold)}
+main .findings .blocker dt{color:var(--danger);background:var(--rose)}
+main .graph{--bar:light-dark(#3869db,#8cb6ff);--hatching:repeating-linear-gradient(-45deg,var(--bar) 0 4px,color-mix(in srgb,var(--bar) 49%,var(--paper)) 4px 7px)}
+main .graph .headrow{padding:14px 18px 3px}
+main .keys{display:flex;gap:6px 16px;font-size:12px;color:var(--soft);flex-wrap:wrap}
+main .keys span{display:inline-flex;align-items:center;gap:6px}
+main .keys i{width:12px;height:10px;display:inline-block;border-radius:2px;background:var(--bar)}
+main .keys i.part,main .part .column{background:var(--hatching)}
+main .keys .needs{color:var(--caution)}
+main .plot{--high:137px;position:relative;margin:31px 15px 0 58px;display:grid;grid-template-columns:repeat(9,minmax(0,1fr));isolation:isolate}
+main .scale{position:absolute;inset:0 0 auto;height:var(--high);pointer-events:none;z-index:-1}
+main .scale span{position:absolute;width:100%;left:0;height:1px;background:var(--edge);display:block}
+main .scale i{position:absolute;right:calc(100% + 9px);font-size:11.5px;font-style:normal;white-space:nowrap;width:max-content;top:0;transform:translateY(-50%);color:var(--soft)}
+main .bar-action{appearance:none;font:inherit;color:var(--ink);width:100%;min-width:0;padding:0;margin:0;cursor:pointer;border:0;background:transparent;display:grid;grid-template-rows:var(--high) auto;align-content:start;border-radius:4px;letter-spacing:0;text-align:center;box-shadow:none}
+main .bar-action:is(:hover,:focus-visible,[aria-pressed="true"]){background:color-mix(in srgb,var(--brand) 6%,transparent)}
+main .bar-action:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
+main .bar-action[aria-pressed="true"] .bar-label{color:var(--brand)}
+main .stick{height:100%;position:relative;display:flex;align-items:flex-end;justify-content:center}
+main .column{background:var(--bar);display:block;height:var(--v);width:clamp(20px,40%,41px);border-radius:4px 4px 0 0}
+main .point{position:absolute;bottom:calc(var(--top) + 4px);font-size:13px;line-height:1.3;font-weight:650;white-space:nowrap}
+main .bar-action.miss .point{bottom:38%;padding:3px 7px;border-radius:5px;background:var(--gold);font-size:12px;color:var(--caution);font-weight:550}
+main .bar-label{font-size:12px;line-height:1.45;font-weight:600;display:block;padding:9px 1px 6px}
+main .bar-label small{display:block;font-size:11.5px;color:var(--soft);font-weight:400;margin-top:2px}
+main .readout{font-size:12.5px;background:var(--quiet);display:flex;align-items:baseline;gap:3px 10px;flex-wrap:wrap;color:var(--soft);margin:7px 16px 14px;padding:8px 11px;border-radius:6px;min-height:36px}
+main .readout strong{color:var(--ink);font-weight:600}
+@container bench (max-width:915px){
+ main .bar-label{font-size:11.5px}
+ main .point{font-size:12px}
+ main .plot{margin-inline:48px 9px}
+}
+@container bench (max-width:710px){
+ main .graph .headrow{padding:13px 14px 8px}
+ main .scale{display:none}
+ main .plot{margin:0 13px;grid-template-columns:minmax(0,1fr)}
+ main .bar-action{grid-template-columns:108px minmax(0,1fr);grid-template-rows:auto;align-items:center;text-align:left;min-height:46px;padding:3px}
+ main .bar-label{grid-column:1;grid-row:1;font-size:12px;padding:0}
+ main .bar-label small{margin-top:0}
+ main .stick{grid-column:2;display:grid;grid-template-columns:minmax(0,1fr) 63px;align-items:center;justify-items:start;height:auto}
+ main .stick:before{content:"";grid-column:1;grid-row:1;width:100%;height:12px;background:var(--quiet);border-radius:3px}
+ main .column{grid-column:1;grid-row:1;width:var(--v);height:12px;border-radius:3px}
+ main .point,main .bar-action.miss .point{position:static;grid-column:2;grid-row:1;justify-self:end}
+ main .bar-action.miss .stick:before{background:none}
+ main .readout{margin:6px 11px 11px}
+}
+@container bench (max-width:640px){
+ main .brief{padding:13px 12px}
+ main .brief .tagline{font-size:13.5px}
+ main .findings>div{gap:7px}
+ main .findings dt{padding-inline:5px}
+ main .plot{margin-inline:9px}
+ main .keys{gap:5px 10px}
+}
+
+main .keys i.prior, main .column.prior {background:light-dark(#b3c0d2,#697b95)}
+main .stick:has(.prior) .column {width:26%;margin-inline:1px}
+main .facts section,main .line dt,main .line dd{min-width:0}
+main .facts .footline{margin:0}
+main .records{padding:0 18px 12px}
+main .records summary{display:flex;align-items:center;gap:14px;justify-content:space-between;color:var(--brand);font-weight:550;font-size:13px;border-top:1px solid var(--edge);min-height:36px;padding:3px 7px}
+main .records article{padding:10px 4px;font-size:13px}
+main .records h3,main .records h4{margin:12px 0 6px;font-size:14px}
+main .records .note{color:var(--soft);line-height:1.7}
+main .records .scroll{overflow:auto;max-height:460px;margin:10px 0}
+main .records table{border-collapse:collapse;width:100%;font-size:12.5px;text-align:left}
+main .records th,main .records td{padding:8px 10px;border-bottom:1px solid var(--edge);min-width:88px;vertical-align:top}
+main .records th{background:var(--quiet);position:sticky;top:0;z-index:1}
+main .records td:first-child{min-width:142px}
+main .records td small{display:block;color:var(--soft)}
+main .records .up{color:var(--positive)}
+main .records .down{color:var(--danger)}
+main .records ul{padding-left:18px}
+main .failed-cases ul{padding:0;list-style:none}
+main .fc{padding:9px 12px;margin:7px 0;border-radius:7px;background:var(--quiet)}
+main .fc-head{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline}
+main .fc-head span{color:var(--soft)}
+main .fc-head small{color:var(--danger)}
+main .fc dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin-top:6px}
+main .fc dt{color:var(--soft)}
+main .native-bar{display:block;position:relative;min-width:60px;height:5px;background:var(--edge);margin-top:5px;border-radius:2px}
+main .native-bar i{display:block;height:100%;position:absolute;border-radius:2px;background:var(--brand)}
+main .native-bar i.prior{background:light-dark(#b3c0d2,#697b95)}
+main .records .st{font-size:12px;font-weight:400;color:var(--soft)}
+main .records code{overflow-wrap:anywhere}
+@container bench (max-width:710px){
+ main .stick:has(.prior) .column{width:var(--v);margin-inline:0;height:9px}
+ main .stick .column.prior{grid-row:1;transform:translateY(-6px)}
+ main .stick:has(.prior) .column.current{transform:translateY(6px)}
+ main .stick:has(.prior):before{height:22px}
+}
+@media print{
+ :root{color-scheme:light}
+ body{padding:0}
+ main{border:0}
+ main .panel,main .facts{break-inside:avoid}
+ main .records .scroll{max-height:none;overflow:visible}
+ main *{print-color-adjust:exact}
+}
+"""
+
+
+
+CORE_SCRIPT = """
+<script>
+const actions=document.querySelectorAll(".bar-action");
+const readout=document.querySelector(".readout");
+const title=readout.querySelector("strong"),note=readout.querySelector("span");
+const initial=note.textContent;
+actions.forEach(button=>button.addEventListener("click",()=>{
+ const active=button.getAttribute("aria-pressed")!=="true";
+ actions.forEach(el=>el.setAttribute("aria-pressed",String(active&&el===button)));
+ title.textContent=active?button.dataset.name:"读图";
+ note.textContent=active?button.dataset.note:initial;
+}));
+</script>
+"""
+
+
+def core_status(counts):
+    return ["%d 项%s" % (counts[k], label) for k, label in SCORING.items()]
+
+
+def core_header(run, previous):
+    meta = []
+    if run.get("build_status"):
+        meta.append("蓝盾构建" + run["build_status"])
+    for key, label in (("framework_ref", "框架"), ("model", "模型"), ("benchmark_commit", "评测版本")):
+        if run.get(key):
+            meta.append(label + " " + (run[key][:7] if key == "benchmark_commit" else run[key]))
+    if str(run.get("duration_seconds", "")).isdigit():
+        minutes = int(run["duration_seconds"]) // 60
+        meta.append("耗时 %d 小时 %d 分" % divmod(minutes, 60))
+    meta.append("历史基线 #%s" % previous.get("build_num", "—") if previous else "无历史基线")
+    return meta
+
+
+def report_time(run):
+    stamp = run.get("time", "")
+    try:
+        local = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ") + timedelta(hours=8)
+        return local.strftime("%Y-%m-%d %H:%M") + " · 北京时间"
+    except ValueError:
+        return stamp
+
+
+def core_notes(b, result, hint, facts, note):
+    """Concise, accessible chart readout including the actual denominator."""
+    counts = b["coverage_counts"]
+    pieces = ["有效评分 %s %s。" % (fraction(counts["graded"], counts["planned"]), CORE[b["id"]][3])]
+    if result != "—":
+        pieces.append(result + "。")
+    if hint:
+        pieces.append(hint + "。")
+    if b["id"] == "anthropic_skills" and facts:
+        pieces.append("，".join(k + " " + v for k, v in facts[0][1][1:]) + "。")
+    if b["id"] == "activationbench" and facts:
+        pieces.append("，".join(k + " " + v for k, v in facts[0][1][:2]) + "。")
+    if b["id"] == "knowledge-zh" and facts:
+        pieces.append("，".join(k + " " + v for k, v in facts[0][1][:4]) + "。")
+    if b["id"] == "summary-lme" and facts:
+        pieces.append("已判样本中，" + "，".join(k + " " + v for k, v in facts[0][1]) + " 正确。")
+    return "".join(pieces) + note
+
+
+def core_chart(card, summaries):
+    metrics = metric_lookup(card)
+    parts = ['<section class="panel graph" aria-label="九套评测主指标柱状图">'
+             '<div class="headrow"><h3>主指标概览 <small>按各项满分折算柱高</small></h3><div class="keys">']
+    if any(b["overview"]["previous"] is not None for b in card["benchmarks"]):
+        parts.append('<span><i class="prior"></i>历史基线</span>')
+    parts.append('<span><i></i>评分完整</span><span><i class="part"></i>部分有效</span>'
+                 '<span class="needs">待补评留空</span></div></div>'
+                 '<div class="plot" role="group" aria-label="选择任意一项查看样本数和统计口径">'
+                 '<div class="scale" aria-hidden="true">')
+    for value in range(100, -1, -25):
+        parts.append('<span style="top:%d%%"><i>%d%%</i></span>' % (100 - value, value))
+    parts.append('</div>')
+    for b in card["benchmarks"]:
+        bid, view = b["id"], b["overview"]
+        short, label = CORE[bid][1:3]
+        note = core_notes(b, *summaries[bid])
+        metric = metrics.get(b["primary_metric"], {})
+        compare = view["previous"] is not None
+        if compare:
+            note = "基线 %s → 本次 %s，变化 %s。%s" % (
+                chart_value(metric, "prev"), view["display"], metric_change(metric), note)
+        elif card.get("previous_run") and metric.get("comparison_reason"):
+            note += "历史对比已跳过，%s。" % metric["comparison_reason"]
+        state = {"blocked": "miss", "partial": "part", "complete": "full"}[b["scoring_status"]]
+        height = view["value"] * 100 / view["scale"] if view["value"] is not None else 0
+        top = max(height, view["previous"] * 100 / view["scale"]) if compare else height
+        parts.append('<button type="button" class="bar-action %s" aria-pressed="false" '
+                     'data-name="%s" data-note="%s" aria-label="%s %s %s。%s" style="--v:%.5f%%;--top:%.5f%%"><span class="stick">' %
+                     (state, esc(b["label"]), esc(note), esc(b["label"]), esc(label), esc(view["display"]), esc(note), height, top))
+        if compare:
+            parts.append('<span class="column prior" style="--v:%.5f%%" title="基线 %s"></span>' %
+                         (view["previous"] * 100 / view["scale"], esc(chart_value(metric, "prev"))))
+        if view["value"] is not None:
+            parts.append('<span class="column current"></span>')
+        parts.append('<span class="point">%s</span></span><span class="bar-label">%s<small>%s</small></span></button>' %
+                     (esc(view["display"]), short, label))
+    parts.append('</div><div class="readout" aria-live="polite" aria-atomic="true"><strong>读图</strong>'
+                 '<span>柱顶保留原始单位。LoCoMo 满分为 1，各项只与自身历史比较。选择柱子可查看样本数。</span></div></section>')
+    return "".join(parts)
+
+
+def record_rows(b):
+    if b.get("controlled_failures"):
+        yield "受控问答执行失败", ("分片", "题号", "模式", "HTTP", "错误类别"), [
+            (row["shard"], row["id"], row["mode"], row.get("http_status") or "—", row["error"])
+            for row in b["controlled_failures"]]
+    if b.get("ungraded"):
+        names = {"empty": "裁判空答", "request": "裁判请求失败", "invalid": "非法判词",
+                 "execution": "执行失败", "ungraded": "未评分"}
+        yield "缺判明细", ("题号", "模式", "原因"), [
+            (r["id"], LME_NAMES[r["mode"]], names[r["reason"]]) for r in b["ungraded"]]
+    if b.get("pairs"):
+        yield "同次构建逐题变化", ("任务", "试验条件", "基线组 → 进化组"), [
+            (task, variant or "—", label) for key, label in
+            (("gained", "失败 → 通过"), ("lost", "通过 → 失败"), ("ungraded", "缺少判定"))
+            for task, variant in b["pairs"][key]]
+
+
+def core_table(headings, rows):
+    p = ['<div class="scroll"><table><thead><tr>']
+    p.extend("<th>%s</th>" % esc(v) for v in headings)
+    p.append("</tr></thead><tbody>")
+    for row in rows:
+        p.append("<tr>" + "".join("<td>%s</td>" % esc(v) for v in row) + "</tr>")
+    return "".join(p) + "</tbody></table></div>"
+
+
+def core_row(card, b, dim, detail, facts):
+    bid, status = b["id"], b["scoring_status"]
+    main, hint, groups, note = facts
+    counts = b["coverage_counts"]
+    state = {"blocked": "miss", "partial": "part", "complete": "full"}[status]
+    red = status == "blocked" or (bid == "anthropic_skills" and b["groups"].get("composed", {}).get("passed") == 0)
+    p = ['<details class="bench" id="row-%s"><summary><span class="domain">%s</span>'
+         '<span class="name" data-dim="%s">%s</span><span class="result%s">%s<small>%s</small></span>'
+         '<span class="cover">%s<small>%s</small></span><span class="state %s">%s</span></summary>' %
+         (bid, dim, CORE[bid][1], esc(b["label"]), " t-bad" if red else "", esc(main), esc(hint),
+          fraction(counts["graded"], counts["planned"]), CORE[bid][3], state, SCORING[status])]
+    p.append('<div class="facts">')
+    for title, rows in groups:
+        p.append('<section><h3>%s</h3><dl>' % esc(title))
+        p.extend('<div class="line"><dt>%s</dt><dd>%s</dd></div>' % (esc(k), esc(v)) for k, v in rows)
+        p.append('</dl></section>')
+    p.append('<p class="footline">%s</p></div>' % esc(note))
+    if b["counts"]:
+        p.append('<details class="records"><summary>指标口径、执行异常与逐题记录</summary>')
+        for title, headings, rows in record_rows(b):
+            if rows:
+                p.append("<h4>%s</h4>" % title + core_table(headings, rows))
+        ms = [m for m in card["metrics"] if m["bench"] == bid]
+        p.append(benchmark_detail(card, detail, b, ms))
+        p.append('</details>')
+    return "".join(p) + '</details>'
+
+
+def render_core_html(card):
+    run, previous, c = card["run"], card["previous_run"], card["conclusions"]
+    metrics = metric_lookup(card)
+    summaries = {b["id"]: core_details(b, metrics) for b in card["benchmarks"]}
+    p = ['<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+         '<meta name="viewport" content="width=device-width,initial-scale=1">'
+         '<title>trpc-agent-go 评测报告</title><style>', CORE_CSS, '</style></head><body><main>',
+         '<header class="mast"><div class="brandrow"><svg class="logo" width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">'
+         '<rect width="26" height="26" rx="7" fill="currentColor"/><path d="M6.5 18.5v-4m6.5 4V7.5m6.5 11v-8" '
+         'stroke="var(--paper)" stroke-width="3.4" stroke-linecap="round"/></svg><h2>trpc-agent-go 评测报告</h2>',
+         '<span class="chip">#%s %s</span></div><div class="meta">' %
+         (esc(run.get("build_num") or "—"), esc(run.get("source") or "观察模式"))]
+    for label in core_header(run, previous):
+        p.append('<span%s>%s</span>' % (' class="ok"' if label == "蓝盾构建成功" else "", esc(label)))
+    p.append('</div></header><div class="body"><section class="panel brief" aria-label="报告结论">'
+             '<div class="headrow"><h3>报告结论</h3><div class="statusrow">')
+    p.extend('<span class="t-%s">%s</span>' % pair for pair in zip(("good", "warn", "bad"), core_status(c["counts"])))
+    p.append('</div></div><p class="tagline">%s</p><dl class="findings">' % esc(c["verdict"]))
+    for css, (label, text) in zip(("", "check", "blocker"), c["findings"]):
+        content = re.sub(r"(\d+(?:\.\d+)?%|通过 \d+/\d+|\d+ 个分片|\d+ 次裁判空答)", r"<b>\1</b>", esc(text))
+        p.append('<div class="%s"><dt>%s</dt><dd>%s</dd></div>' % (css, label, content))
+    p.append('</dl></section>')
+    p.append(core_chart(card, summaries))
+    p.append('<section class="panel" aria-label="评测结果"><div class="headrow">'
+             '<h3>评测明细 <small>7 个能力维度 · 9 套评测</small></h3><span class="hint">%s</span></div>'
+             '<div class="cols" aria-hidden="true"><span class="domain">能力维度</span><span>Benchmark</span>'
+             '<span>核心结果</span><span>有效评分 / 计划</span><span>评分状态</span><span></span></div>' %
+             ("灰柱仅展示可比的历史成绩" if previous else "本次对照均在同一构建内完成"))
+    benches = bench_lookup(card)
+    for dim in card["dimensions"]:
+        for row in dim["benchmarks"]:
+            p.append(core_row(card, benches[row["id"]], dim["label"], row, summaries[row["id"]]))
+    p.append('</section><footer><span>评分完整仅表示全部取得判定，答错和计为失败的超时也在分母内。</span>'
+             '<span>%s</span></footer></div></main>' % esc(report_time(run)))
+    return "".join(p) + CORE_SCRIPT + "</body></html>"
+
+
+def render_core_markdown(card):
+    c, run = card["conclusions"], card["run"]
+    metrics = metric_lookup(card)
+    lines = ["# trpc-agent-go 评测报告 #%s %s" % (esc(run.get("build_num") or "—"), esc(run.get("source"))), "",
+             " · ".join(esc(v) for v in core_header(run, card["previous_run"])), "", "## 报告结论", "",
+             " · ".join(core_status(c["counts"])), "", esc(c["verdict"]), ""]
+    lines.extend("- **%s**　%s" % (k, esc(v)) for k, v in c["findings"])
+
+    def table(headings, rows):
+        lines.extend(["", "| " + " | ".join(headings) + " |", "|" + "---|" * len(headings)])
+        for row in rows:
+            lines.append("| " + " | ".join(esc(v).replace("|", "&#124;").replace("\n", " ") for v in row) + " |")
+        lines.append("")
+
+    overview = []
+    for b in card["benchmarks"]:
+        m = metrics.get(b["primary_metric"], {})
+        counts, view = b["coverage_counts"], b["overview"]
+        before, delta = "—", "—"
+        if view["previous"] is not None:
+            before, delta = chart_value(m, "prev"), metric_change(m)
+        overview.append((b["label"], SCORING[b["scoring_status"]], fraction(counts["graded"], counts["planned"]),
+                         view["label"], view["display"], before, delta))
+    table(("Benchmark", "评分状态", "有效评分 / 计划", "代表指标", "本次", "基线", "变化"), overview)
+    for b in card["benchmarks"]:
+        result, hint, facts, note = core_details(b, metrics)
+        lines.extend(["## " + b["label"], "", esc(result + " · " + hint), ""])
+        for title, rows in facts:
+            table((esc(title), "结果"), rows)
+        lines.append(esc(note))
+        lines.extend("- " + esc(issue) for issue in b["issues"])
+        for title, headings, rows in record_rows(b):
+            if rows:
+                lines.extend(["", "### " + title])
+                table(headings, rows)
+        other = [(m["label"], metric_value(m)) for m in card["metrics"]
+                 if m["bench"] == b["id"] and not m["headline"]]
+        if other:
+            table(("分项与辅助指标", "本次"), other)
+        if b["id"] == "anthropic_skills":
+            table(("分组", "用例", "结果", "类型", "原因"), agent_case_details(card))
+        if b["id"] == "skillcraft":
+            for title, headings, rows in skillcraft_tables(card, b):
+                lines.extend(["", "### " + title])
+                table(headings, rows)
+        lines.append("")
+    return "\n".join(lines)
 
 
 def render_html(card):
-    card = report_display_card(card)
+    if card.get("core"):
+        return render_core_html(card)
     run = card.get("run") or {}
     benches, metrics = bench_lookup(card), metric_lookup(card)
     p = ['<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
@@ -1757,8 +2718,9 @@ def render_html(card):
 
 
 def render_markdown(card):
-    card = report_display_card(card)
-    concl = conclusions(card)
+    if card.get("core"):
+        return render_core_markdown(card)
+    concl = card["conclusions"]
     lines = ["# Benchmark 评测结论：%s" % concl["verdict"], ""]
     lines += ["- " + x for x in concl["lines"]]
     if card.get("previous_run") is not None:

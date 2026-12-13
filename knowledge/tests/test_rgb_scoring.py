@@ -21,3 +21,51 @@ class RGBScoringTest(unittest.TestCase):
             self.assertCountEqual(passages(row, mode), expected)
         row["positive"] = [["a", "b"], ["c", "d"]]
         self.assertCountEqual(passages(row, "integrate"), "abcd1")
+
+
+class RGBRecoveryTest(unittest.TestCase):
+    def test_single_failure_keeps_other_cases_and_retry_only_fills_holes(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from score_rgb import score_cases
+
+        cases = [({"id": n, "query": str(n), "positive": ["a"], "negative": ["b"],
+                   "answer": "yes"}, "noise") for n in range(3)]
+
+        def post(url, json, timeout):
+            result = Mock(headers={"Content-Type": "application/json"})
+            if json["question"].endswith("1"):
+                result.status_code = 500
+                result.json.return_value = {"error_type": "rate_limited", "message": "secret"}
+            else:
+                result.status_code = 200
+                result.json.return_value = {"answer": "yes"}
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp, patch("score_rgb.requests.post", side_effect=post) as request:
+            output = Path(tmp) / "rgb.jsonl"
+            score_cases(cases, output)
+            rows = {r["id"]: r for r in map(json.loads, output.read_text().splitlines())}
+            self.assertEqual(set(rows), {0, 1, 2})
+            self.assertEqual(rows[1], {"id": 1, "mode": "noise", "http_status": 500, "error": "rate_limited"})
+            self.assertTrue(rows[0]["scores"]["noise"] and rows[2]["scores"]["noise"])
+            request.side_effect = None
+            request.return_value = post(None, {"question": "ok"}, 0)
+            score_cases(cases, output)
+            self.assertEqual(request.call_count, 4)
+            self.assertTrue(json.loads(output.read_text().splitlines()[-1])["scores"]["noise"])
+
+    def test_untrusted_body_not_archived(self):
+        from unittest.mock import Mock, patch
+        import requests
+        from score_rgb import run_case
+
+        case = ({"id": 1, "query": "Q", "positive": [], "negative": [], "answer": "A"}, "reject")
+        with patch("score_rgb.requests.post", side_effect=requests.Timeout("secret")):
+            self.assertEqual(run_case(case)["error"], "timeout")
+        bad = Mock(status_code=500, headers={"Content-Type": "application/json"})
+        bad.json.return_value = {"error_type": "secret"}
+        with patch("score_rgb.requests.post", return_value=bad):
+            self.assertEqual(run_case(case)["error"], "http_error")

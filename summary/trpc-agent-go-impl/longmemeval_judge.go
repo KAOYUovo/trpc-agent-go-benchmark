@@ -11,40 +11,99 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go-benchmark/summary/trpc-agent-go-impl/evaluation/dataset"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// Mirror xiaowu0162/LongMemEval src/evaluation/evaluate_qa.py. Use the
-// configured model, recording transport failures separately from "no".
-func judgeLME(ctx context.Context, judge model.Model, q *dataset.LongMemEvalInstance, answer string) (bool, error) {
-	prompt, err := lmeJudgePrompt(q.QuestionType, q.Question, q.Answer, answer, strings.Contains(q.QuestionID, "_abs"))
+// Allow room for reasoning tokens before the short yes/no verdict.
+const lmeJudgeMaxTokens = 256
+
+// Reuse the stored responses and references. No agent, summary or retrieval
+// requests are needed. Never mix old and new verdicts in one evaluation.
+func (b *LongMemEvalBenchmark) rejudge(ctx context.Context, judge model.Model) error {
+	input, err := os.Stat(b.cfg.DatasetPath)
 	if err != nil {
-		return false, err
+		return err
+	}
+	if out, err := os.Stat(filepath.Join(b.cfg.OutputDir, "results.json")); err == nil && os.SameFile(input, out) {
+		return fmt.Errorf("use a separate output directory for rejudging")
+	}
+	data, err := os.ReadFile(b.cfg.DatasetPath)
+	if err != nil {
+		return err
+	}
+	var results LMEResults
+	if err := json.Unmarshal(data, &results); err != nil {
+		return err
+	}
+	if results.DatasetFormat != string(datasetFormatLongMemEval) || len(results.Cases) == 0 {
+		return fmt.Errorf("expected LongMemEval results with saved cases")
+	}
+	results.JudgeModel = b.cfg.ModelName
+	results.JudgeMaxTokens = lmeJudgeMaxTokens
+	for _, c := range results.Cases {
+		q := &dataset.LongMemEvalInstance{QuestionID: c.QuestionID, QuestionType: c.QuestionType, Question: c.Question, Answer: c.Answer}
+		for _, m := range []*LMEModeResult{c.LongContext, c.Summary, c.OnDemand} {
+			if m != nil && m.Error == "" {
+				m.judge(ctx, judge, q)
+			}
+		}
+	}
+	aggregateLMEResults(&results)
+	printLMEResults(&results)
+	return saveLMEResults(b.cfg.OutputDir, &results)
+}
+
+// Keep the official LongMemEval prompts. A failed or malformed verdict
+// must remain ungraded, distinct from an explicit "no".
+func (mr *LMEModeResult) judge(ctx context.Context, judge model.Model, q *dataset.LongMemEvalInstance) {
+	mr.Correct, mr.JudgeUsage, mr.JudgeError, mr.JudgeFinishReason = nil, nil, "", ""
+	prompt, err := lmeJudgePrompt(q.QuestionType, q.Question, q.Answer, mr.Answer, strings.Contains(q.QuestionID, "_abs"))
+	if err != nil {
+		mr.JudgeError = err.Error()
+		return
 	}
 	responses, err := judge.GenerateContent(ctx, &model.Request{
 		Messages:         []model.Message{model.NewUserMessage(prompt)},
-		GenerationConfig: model.GenerationConfig{Temperature: float64Ptr(0), MaxTokens: intPtr(10)},
+		GenerationConfig: model.GenerationConfig{Temperature: float64Ptr(0), MaxTokens: intPtr(lmeJudgeMaxTokens)},
 	})
 	if err != nil {
-		return false, err
+		mr.JudgeError = "judge request failed"
+		return
 	}
 	var buf strings.Builder
 	for resp := range responses {
 		if resp.Error != nil {
-			return false, fmt.Errorf("judge: %s", resp.Error.Message)
+			mr.JudgeError = "judge request failed"
+			return
+		}
+		if u := resp.Usage; u != nil {
+			mr.JudgeUsage = &TokenUsage{PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens, TotalTokens: u.TotalTokens}
 		}
 		if len(resp.Choices) > 0 {
-			buf.WriteString(resp.Choices[0].Message.Content)
+			choice := resp.Choices[0]
+			if choice.FinishReason != nil {
+				mr.JudgeFinishReason = *choice.FinishReason
+			}
+			buf.WriteString(choice.Message.Content)
 		}
 	}
-	if strings.TrimSpace(buf.String()) == "" {
-		return false, fmt.Errorf("empty judge response")
+	label := strings.ToLower(strings.TrimSpace(buf.String()))
+	switch label {
+	case "yes", "yes.", "no", "no.":
+		correct := label == "yes" || label == "yes."
+		mr.Correct = &correct
+	case "":
+		mr.JudgeError = "empty judge response"
+	default:
+		mr.JudgeError = "invalid judge response"
 	}
-	return strings.Contains(strings.ToLower(buf.String()), "yes"), nil
 }
 
 func (mr *LMEModeResult) judgeLabel() string {

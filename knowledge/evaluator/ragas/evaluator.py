@@ -14,6 +14,7 @@ to assess the quality of RAG systems.
 """
 
 import json
+import math
 import os
 import time
 from datetime import datetime
@@ -111,6 +112,14 @@ class RAGASEvaluator(Evaluator):
             Formatted evaluation result as string.
         """
         metrics = self._compute_metrics(samples)
+        # Preserve per-sample availability. RAGAS means omit NaN values, so
+        # a shard's row count is not the denominator for every metric.
+        details = metrics["detailed_results"]
+        self.sample_scores = [
+            {key: float(details[key][i]) for key in metrics if key != "detailed_results"
+             and details[key][i] is not None and math.isfinite(details[key][i])}
+            for i in range(len(samples))
+        ]
         return self._format_results(metrics)
 
     def _compute_metrics(self, samples: List[EvaluationSample]) -> dict:

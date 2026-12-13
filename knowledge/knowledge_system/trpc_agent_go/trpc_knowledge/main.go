@@ -476,7 +476,11 @@ func handleAnswer(w http.ResponseWriter, r *http.Request) {
 	if req.RGB {
 		result, err := knowledgeSvc.runAgent(ctx, req.Question, req.K, true)
 		if err != nil {
-			http.Error(w, "RGB generation failed", http.StatusInternalServerError)
+			kind := rgbErrorType(err)
+			log.Errorf("[RGB] generation failed: %s", kind)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(AnswerErrorResponse{ErrorType: kind, Message: "RGB generation failed"})
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -505,6 +509,28 @@ func handleAnswer(w http.ResponseWriter, r *http.Request) {
 		Trace:     trace,
 		Message:   fmt.Sprintf("Found %d relevant document(s)", len(documents)),
 	})
+}
+
+// Map gateway errors to stable categories. Raw errors may include the
+// prompt, upstream URL, headers or credentials and must stay out of artifacts.
+func rgbErrorType(err error) string {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "context_length_exceeded"), strings.Contains(msg, "maximum context length"):
+		return "context_limit"
+	case strings.Contains(msg, "content_filter"), strings.Contains(msg, "content policy"):
+		return "content_filter"
+	case strings.Contains(msg, "deadline exceeded"), strings.Contains(msg, "timeout"):
+		return "upstream_timeout"
+	case strings.Contains(msg, "429"), strings.Contains(msg, "rate limit"):
+		return "rate_limited"
+	case strings.Contains(msg, "401 "), strings.Contains(msg, "403 "):
+		return "access_denied"
+	case strings.Contains(msg, "500 "), strings.Contains(msg, "502 "), strings.Contains(msg, "503 "):
+		return "upstream_error"
+	default:
+		return "agent_execution_error"
+	}
 }
 
 func answerErrorType(err error) string {

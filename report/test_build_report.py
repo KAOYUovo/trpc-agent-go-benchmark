@@ -314,20 +314,16 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(dim["delta"])
         self.assertEqual(dim["comparable"], 2)
 
-    def test_gaia_timeout_display_keeps_raw_diagnostics(self):
+    def test_gaia_timeout_keeps_diagnostics_without_losing_a_verdict(self):
         with zipfile.ZipFile(str(self.root / "gaia.zip"), "w") as archive:
             archive.writestr("gaia/report.json", json.dumps(
-                {"total": 16, "accuracy": 93.75, "passed": 15, "timed_out": 1}))
+                {"total": 16, "accuracy": 93.75, "passed": 15, "timed_out": 1, "graded_cases": 16}))
         card = self.card()
         raw = build_report.bench_lookup(card)["gaia"]
-        displayed = build_report.bench_lookup(build_report.report_display_card(card))["gaia"]
-        self.assertEqual(displayed["status"], "ok")
-        self.assertEqual(displayed["issues"], [])
+        self.assertEqual((raw["status"], raw["scoring_status"]), ("ok", "complete"))
         self.assertEqual(raw["issues"], ["超时 1 题"])
-        raw["issues"].append("结果无效：分片 1")
-        displayed = build_report.bench_lookup(build_report.report_display_card(card))["gaia"]
-        self.assertEqual(displayed["status"], "partial")
-        self.assertEqual(displayed["issues"], ["结果无效：分片 1"])
+        self.assertIn("超时 1 题", build_report.render_html(card))
+        self.assertIn("15/16", build_report.render_markdown(card))
 
     def test_partial_rag_raw_values_remain_visible(self):
         def knowledge(stem, n, score):
@@ -358,9 +354,9 @@ class ReportTests(unittest.TestCase):
         # Diagnostic RAGAS rows do not constitute a controlled RGB score.
         self.assertIn("RGB 中文", summary.split("未取得成绩的评测为")[1].split("</p>")[0])
         detail = rendered.split('<article id="bench-knowledge-zh"', 1)[1].split("</article>", 1)[0]
-        self.assertIn('<td class="up">+0.200</td>', detail)
-        self.assertNotIn("覆盖不同", rendered)
-        self.assertNotIn("覆盖不同", build_report.render_markdown(current))
+        self.assertNotIn('<td class="up">+0.200</td>', detail)
+        self.assertIn("覆盖不同", rendered)
+        self.assertIn("覆盖不同", build_report.render_markdown(current))
         self.assertEqual(metric["comparison_reason"], "覆盖不同")
 
 

@@ -122,6 +122,16 @@ go run . \
 |------|---------|-------------|
 | `-lme-question-types` | `""` | LongMemEval question types to include (empty = all) |
 | `-lme-visible-events` | `20` | Number of most recent turns kept directly visible in LongMemEval summary modes |
+| `-lme-rejudge` | `false` | Rejudge all saved LongMemEval responses from a prior results file |
+
+To rejudge existing answers, run the following from `summary/trpc-agent-go-impl` with the judge model and endpoint configured.
+
+```bash
+go run . -dataset-format longmemeval -lme-rejudge \
+  -dataset ../results/results.json -output ../rejudged
+```
+
+This path uses the saved questions, references and model answers without generating a new summary or calling the agent. Use a separate output directory. The judge has a 256-token budget. The results record the judge model, budget, usage and finish reasons when provided. Only unambiguous yes/no verdicts count toward accuracy. Compare all three modes on questions with three valid verdicts.
 
 ## What Each Dataset Measures
 

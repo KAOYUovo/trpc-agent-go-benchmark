@@ -66,6 +66,7 @@ type qmsumConfig struct {
 }
 
 type longMemEvalConfig struct {
+	Rejudge           bool
 	QuestionTypes     string
 	PGVectorDSN       string
 	EmbedModel        string
@@ -76,6 +77,7 @@ type longMemEvalConfig struct {
 }
 
 var (
+	flagLMERejudge     = flag.Bool("lme-rejudge", false, "Rejudge saved LongMemEval results from -dataset in a separate -output directory")
 	flagModel          = flag.String("model", "", "Model name (env MODEL_NAME or gpt-4o-mini)")
 	flagDataset        = flag.String("dataset", "../data/mt-bench-101", "Dataset path")
 	flagOutput         = flag.String("output", "../results", "Output directory")
@@ -228,6 +230,7 @@ func loadAppConfig() (*appConfig, error) {
 			MinDistanceFromEnd: *flagQMSumMinDistanceFromEnd,
 		},
 		LongMemEval: longMemEvalConfig{
+			Rejudge:           *flagLMERejudge,
 			QuestionTypes:     strings.TrimSpace(*flagLMEQuestionTypes),
 			PGVectorDSN:       resolvePGVectorDSN(),
 			EmbedModel:        resolveEmbedModelName(),
@@ -250,6 +253,9 @@ func validateAppConfig(cfg *appConfig) error {
 	}
 	if strings.TrimSpace(cfg.DatasetPath) == "" {
 		return fmt.Errorf("dataset path is required, please set -dataset")
+	}
+	if cfg.LongMemEval.Rejudge && cfg.DatasetFormat != datasetFormatLongMemEval {
+		return fmt.Errorf("-lme-rejudge requires -dataset-format longmemeval")
 	}
 	if cfg.NumCases < 0 {
 		return fmt.Errorf("invalid -num-cases: %d", cfg.NumCases)

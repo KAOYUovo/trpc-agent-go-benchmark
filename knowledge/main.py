@@ -292,6 +292,7 @@ def run_evaluation(
                 {
                     "question": qa.question,
                     "retrieval_queries": [],
+                    "answer_failed": True,
                 }
             )
 
@@ -329,9 +330,18 @@ def run_evaluation(
     try:
         result = evaluator.evaluate(samples)
     except Exception as e:
-        error_msg = f"❌ Evaluation failed: {e}"
-        print(f"\n{error_msg}")
-        return error_msg
+        if dataset_name != "rgb":
+            error_msg = f"❌ Evaluation failed: {e}"
+            print(f"\n{error_msg}")
+            return error_msg
+        # Archive the completed retrieval calls even if RAGAS fails.
+        result = f"Evaluation failed: {type(e).__name__}"
+        for row in sample_debug:
+            row["scores"] = {}
+    else:
+        if dataset_name == "rgb":
+            for row, scores in zip(sample_debug, evaluator.sample_scores):
+                row["scores"] = {} if row.get("answer_failed") else scores
     eval_time = time.time() - eval_start
 
     # Print results
