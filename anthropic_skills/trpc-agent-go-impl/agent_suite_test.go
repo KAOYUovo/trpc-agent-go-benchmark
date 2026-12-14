@@ -152,7 +152,7 @@ func TestAgentCasesFinishBeforeReturningFailure(t *testing.T) {
 					expected[i].FailureType = "execution_error"
 					expected[i].Reason = "model unavailable"
 				}
-				cases = append(cases, agentCase{row.Group, row.Name, func() error {
+				cases = append(cases, agentCase{row.Group, row.Name, func(*agentCaseResult) error {
 					visited = append(visited, i)
 					return cause
 				}})
@@ -254,7 +254,7 @@ func TestAgentCaseArtifactRedactsCredentials(t *testing.T) {
 	var cases []agentCase
 	for i, tc := range tests {
 		err := errors.New(tc.message)
-		cases = append(cases, agentCase{"doc", fmt.Sprint(i), func() error { return err }})
+		cases = append(cases, agentCase{"doc", fmt.Sprint(i), func(*agentCaseResult) error { return err }})
 	}
 	root := t.TempDir()
 	require.Error(t, runAgentCases(cases, root, false))
@@ -293,7 +293,7 @@ func TestAgentFailureLogsAndErrorsRedactCredentials(t *testing.T) {
 
 	cause := errors.New("HTTP 401 " + key + " Authorization: Bearer fake-case-header")
 	for _, caseErr := range []error{cause, mismatchf("assertion: %w", cause)} {
-		err := runAgentCases([]agentCase{{"doc", "pdf", func() error { return caseErr }}}, root, true)
+		err := runAgentCases([]agentCase{{"doc", "pdf", func(*agentCaseResult) error { return caseErr }}}, root, true)
 		require.ErrorIs(t, err, cause)
 		var quality *suiteQualityFailure
 		require.Equal(t, caseErr != cause, errors.As(err, &quality))
@@ -309,4 +309,125 @@ func TestAgentFailureLogsAndErrorsRedactCredentials(t *testing.T) {
 	require.Contains(t, output, "event error: HTTP 403 Authorization: [redacted]")
 	require.Contains(t, output, "preview [redacted]")
 	require.Contains(t, output, "doc/pdf: HTTP 401 [redacted] Authorization: [redacted]")
+}
+
+func TestComposedArtifactAndSkillChecks(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, skillBrandGuide), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, skillBrandGuide, skillDefinitionFile), []byte(testBrandSkillMD()), 0644))
+	repo, err := skillrepo.NewFSRepository(root)
+	require.NoError(t, err)
+	tasks := composedTasks(repo)
+	require.Len(t, tasks, 4)
+	brand := tasks[0]
+	require.Equal(t, scenarioBrandLanding, brand.name)
+
+	// Like build #3: both skills loaded, the frontend wrote directly to out/.
+	ws := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(ws, dirBrandLanding), 0755))
+	for name, content := range map[string]string{
+		fileBrandTokens: testBrandTokensJSON(), fileBrandStylesCSS: testBrandStylesCSS(), fileBrandIndexHTML: testBrandIndexHTML(),
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(ws, name), []byte(content), 0644))
+	}
+	cap := runCapture{
+		workspace: &runWorkspace{path: ws},
+		ToolCalls: []toolCall{
+			{"a", toolSkillLoad, []byte(`{"skill":"brand-guidelines"}`)},
+			{"b", toolWorkspaceExec, []byte(`{"command":"cat SKILL.md","cwd":"skills/brand-guidelines"}`)},
+			{"c", toolSkillLoad, []byte(`{"skill":"frontend-design"}`)},
+			{"d", toolWorkspaceExec, []byte(`{"command":"echo html > out/brand_landing/index.html"}`)},
+		},
+		ToolResults: []toolResult{
+			{"a", toolSkillLoad, `"loaded: brand-guidelines"`},
+			{"b", toolWorkspaceExec, `{"exit_code":0,"status":"exited"}`},
+			{"c", toolSkillLoad, `"loaded: frontend-design"`},
+			{"d", toolWorkspaceExec, `{"exit_code":0,"status":"exited"}`},
+		},
+	}
+	run := func() (agentCaseResult, error) {
+		t.Helper()
+		err := runAgentCases([]agentCase{{"composed", brand.name, func(r *agentCaseResult) error {
+			return brand.evaluate(cap, r)
+		}}}, root, false)
+		raw, readErr := os.ReadFile(filepath.Join(root, "agent-cases.json"))
+		require.NoError(t, readErr)
+		var rows []agentCaseResult
+		require.NoError(t, json.Unmarshal(raw, &rows))
+		require.Len(t, rows, 1)
+		return rows[0], err
+	}
+	row, err := run()
+	require.NoError(t, err)
+	require.True(t, *row.Passed)
+	require.True(t, *row.ArtifactPassed)
+	require.Equal(t, []string{skillBrandGuide, skillFrontendDesign}, row.LoadedSkills)
+	require.Equal(t, []string{skillBrandGuide}, row.MatchedExecutionSkills)
+	require.Error(t, requireSuccessfulSkillRun(cap, skillFrontendDesign, false))
+
+	// A failure on the first command cannot borrow an unrelated success.
+	cap.ToolResults[1].ToolID = "unrelated"
+	cap.ToolResults[2].Content = `"unknown skill"`
+	row, err = run()
+	require.NoError(t, err)
+	require.Empty(t, row.MatchedExecutionSkills)
+	require.Equal(t, []string{skillBrandGuide}, row.LoadedSkills)
+
+	// Even full execution coverage cannot rescue a missing deliverable.
+	cap.ToolResults[1].ToolID = "b"
+	cap.ToolCalls[3].Args = []byte(`{"command":"cat skills/frontend-design/SKILL.md"}`)
+	require.NoError(t, os.Remove(filepath.Join(ws, fileBrandIndexHTML)))
+	row, err = run()
+	var quality *suiteQualityFailure
+	require.ErrorAs(t, err, &quality)
+	require.False(t, *row.Passed)
+	require.False(t, *row.ArtifactPassed)
+	require.Equal(t, row.ExpectedSkills, row.MatchedExecutionSkills)
+	require.Equal(t, "assertion_failure", row.FailureType)
+
+	cap.workspace = &runWorkspace{}
+	row, err = run()
+	require.Error(t, err)
+	require.Nil(t, row.Passed)
+	require.Nil(t, row.ArtifactPassed)
+	require.Equal(t, "execution_error", row.FailureType)
+
+	// A turn ending after load alone is a graded failure, not an executor error.
+	cap.ToolCalls = cap.ToolCalls[:1]
+	cap.ToolResults = cap.ToolResults[:1]
+	row, err = run()
+	require.ErrorAs(t, err, &quality)
+	require.False(t, *row.ArtifactPassed)
+	require.Equal(t, "no output files produced", row.Reason)
+}
+
+func TestComposedChecksEverySkill(t *testing.T) {
+	task := composedTasks(nil)[2]
+	require.Equal(t, scenarioDocxToPPTX, task.name)
+	cap := runCapture{
+		workspace: &runWorkspace{path: t.TempDir()},
+		ToolCalls: []toolCall{
+			{"x", toolWorkspaceExec, []byte(`{"command":"cat skills/docx/SKILL.md"}`)},
+			{"y", toolWorkspaceExec, []byte(`{"command":"unzip out/docx_bench.docx"}`)},
+			{"z", toolWorkspaceExec, []byte(`{"command":"cat skills/pptx/SKILL.md"}`)},
+		},
+		ToolResults: []toolResult{
+			{"x", toolWorkspaceExec, `{"exit_code":1}`},
+			{"y", toolWorkspaceExec, `{"exit_code":0}`},
+			{"z", toolWorkspaceExec, `{"status":"timed_out"}`},
+		},
+	}
+	var result agentCaseResult
+	err := task.evaluate(cap, &result)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Equal(t, []string{skillDocx, skillPPTX}, result.ExpectedSkills)
+	require.Empty(t, result.LoadedSkills)
+	require.Empty(t, result.MatchedExecutionSkills)
+}
+
+func TestPromptsUseAvailableExecutionTool(t *testing.T) {
+	for _, prompt := range []string{docCasePrompt(skillDocx), internalCommsPrompt(), brandLandingPrompt()} {
+		require.NotContains(t, prompt, "skill_run")
+		require.Contains(t, prompt, "workspace_exec")
+	}
 }

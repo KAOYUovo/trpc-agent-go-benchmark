@@ -199,31 +199,28 @@ func runAgentSuite(
 	if !skipDocCases {
 		for _, s := range selected {
 			name := s.Name
-			cases = append(cases, agentCase{"doc", name, func() error {
+			cases = append(cases, agentCase{"doc", name, func(*agentCaseResult) error {
 				return runAgentDocCase(r, repo, name, stats, debug, progress)
 			}})
 		}
 	}
 	if withExec && !skipDocCases {
-		cases = append(cases, agentCase{"extra", skillInternalComms, func() error {
+		cases = append(cases, agentCase{"extra", skillInternalComms, func(*agentCaseResult) error {
 			return runInternalCommsSelectDocsCase(r, repo, debug, progress)
 		}})
 	}
 	if withExec && onlySkill == "" {
-		cases = append(cases,
-			agentCase{"composed", scenarioBrandLanding, func() error {
-				return runScenarioBrandLanding(r, repo, debug, progress)
-			}},
-			agentCase{"composed", scenarioLaunchKit, func() error {
-				return runScenarioLaunchKit(r, repo, debug, progress)
-			}},
-			agentCase{"composed", scenarioDocxToPPTX, func() error {
-				return runScenarioDocxToPPTX(r, debug, progress)
-			}},
-			agentCase{"composed", scenarioTemplateToValidate, func() error {
-				return runScenarioTemplateToValidate(r, debug, progress)
-			}},
-		)
+		for _, task := range composedTasks(repo) {
+			task := task
+			cases = append(cases, agentCase{"composed", task.name, func(result *agentCaseResult) error {
+				sessionID := agentSessionPrefix + "scenario-" + task.name
+				cap, err := runOnce(r, defaultUserID, sessionID, model.NewUserMessage(task.prompt), debug, progress)
+				if err != nil {
+					return err
+				}
+				return task.evaluate(cap, result)
+			}})
+		}
 	}
 	return runAgentCases(cases, workRoot, progress)
 }
@@ -424,7 +421,7 @@ func benchSystemPrompt() string {
 
 type agentCase struct {
 	group, name string
-	run         func() error
+	run         func(*agentCaseResult) error
 }
 
 type agentCaseResult struct {
@@ -433,6 +430,15 @@ type agentCaseResult struct {
 	Passed      *bool  `json:"passed"`
 	FailureType string `json:"failure_type,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+	*SkillChecks
+}
+
+// SkillChecks separates artifact acceptance from evidence about each required skill.
+type SkillChecks struct {
+	ArtifactPassed         *bool    `json:"artifact_passed"`
+	ExpectedSkills         []string `json:"expected_skills"`
+	LoadedSkills           []string `json:"loaded_skills"`
+	MatchedExecutionSkills []string `json:"matched_execution_skills"`
 }
 
 // Only assertion failures are eligible for report-only mode. Any error from
@@ -449,9 +455,10 @@ func runAgentCases(cases []agentCase, workRoot string, progress bool) error {
 	var mismatches, executionErrors []error
 	for i, c := range cases {
 		progressf(progress, "Agent case [%d/%d]: %s/%s", i+1, len(cases), c.group, c.name)
-		err := c.run()
+		result := agentCaseResult{Group: c.group, Name: c.name}
+		err := c.run(&result)
 		passed := err == nil
-		result := agentCaseResult{Group: c.group, Name: c.name, Passed: &passed}
+		result.Passed = &passed
 		if err != nil {
 			failure := redactError(fmt.Errorf("%s/%s: %w", c.group, c.name, err))
 			result.Reason = shortFailureReason(err)
@@ -465,6 +472,9 @@ func runAgentCases(cases []agentCase, workRoot string, progress bool) error {
 				executionErrors = append(executionErrors, failure)
 			}
 			progressf(progress, "  %v", failure)
+		}
+		if result.SkillChecks != nil {
+			result.ArtifactPassed = result.Passed
 		}
 		results = append(results, result)
 	}
@@ -555,7 +565,7 @@ func runAgentDocCase(
 	}
 	gotHeading, ok := headingFromLastSkillRun(cap.ToolResults)
 	if !ok {
-		return mismatchf("%s: missing skill_run stdout%s",
+		return mismatchf("%s: missing command output%s",
 			skillName, debugSuffix(cap, debug))
 	}
 	if gotHeading != wantHeading {
@@ -603,13 +613,13 @@ func docCasePrompt(skillName string) string {
 		"Do this exactly:",
 		"1) Call skill_load for skill " + jsonQuote(skillName),
 		"2) Call skill_list_docs for the same skill",
-		"3) Call skill_run to find the first heading line in " +
-			skillDefinitionFile,
+		"3) Run a shell command in the loaded skill directory to find the first heading in " + skillDefinitionFile,
+		"   For workspace_exec, set cwd to " + jsonQuote(path.Join("skills", skillName)) + ".",
 		"   (first line whose trimmed line starts with '#')",
 		"4) Return ONLY JSON:",
 		`{"skill":` + jsonQuote(skillName) + `,"ok":true}`,
 		"",
-		"For skill_run, run a simple shell pipeline such as:",
+		"Use a shell pipeline such as:",
 		`grep -E '^[[:space:]]*#' ` + skillDefinitionFile +
 			` | head -n 1`,
 	}
@@ -653,7 +663,7 @@ func runInternalCommsSelectDocsCase(
 	}
 	gotLines, ok := formatLinesFromLastSkillRun(cap.ToolResults)
 	if !ok {
-		return mismatchf("internal-comms: missing skill_run stdout%s",
+		return mismatchf("internal-comms: missing command output%s",
 			debugSuffix(cap, debug))
 	}
 	if len(gotLines) != len(wantLines) {
@@ -717,7 +727,7 @@ func requireSuccessfulSkillRun(
 			cap.ToolResults,
 			runToolCall{ID: c.ID},
 		)
-		if !ok {
+		if !ok || res.Name != c.Name {
 			last = fmt.Errorf("missing tool result for skill execution %q",
 				skillName)
 			continue
@@ -819,7 +829,8 @@ func internalCommsPrompt() string {
 		"1) Call skill_load for " + jsonQuote(skillInternalComms),
 		"2) Call skill_select_docs with mode=replace and docs=" +
 			"[" + jsonQuote(doc) + "]",
-		"3) Call skill_run to print the 4-line Formatting template:",
+		"3) Run this command in the loaded skill directory to print the 4-line Formatting template:",
+		"   For workspace_exec, set cwd to skills/internal-comms.",
 		awkCmd,
 		"4) Return ONLY JSON: " +
 			`{"skill":` + jsonQuote(skillInternalComms) +
@@ -1205,13 +1216,13 @@ func skillExecOutput(
 ) (string, int, bool, bool) {
 	switch name {
 	case toolSkillRun:
-		var rr skillRunResult
+		rr := skillRunResult{ExitCode: -1}
 		if err := json.Unmarshal([]byte(content), &rr); err != nil {
 			return "", 0, false, false
 		}
 		return rr.Stdout, rr.ExitCode, rr.TimedOut, true
 	case toolWorkspaceExec:
-		var rr workspaceExecResult
+		rr := workspaceExecResult{ExitCode: -1}
 		if err := json.Unmarshal([]byte(content), &rr); err != nil {
 			return "", 0, false, false
 		}
@@ -1253,40 +1264,53 @@ type runToolCall struct {
 	Command string
 }
 
-func runScenarioBrandLanding(
-	r runner.Runner,
-	repo skillrepo.Repository,
-	debug bool,
-	progress bool,
-) error {
-	sessionID := agentSessionPrefix + "scenario-" + scenarioBrandLanding
-	msg := model.NewUserMessage(brandLandingPrompt())
-	cap, err := runOnce(r, defaultUserID, sessionID, msg, debug, progress)
+type composedTask struct {
+	name, prompt string
+	skills       []string
+	verify       func(string) error
+}
+
+func composedTasks(repo skillrepo.Repository) []composedTask {
+	return []composedTask{
+		{scenarioBrandLanding, brandLandingPrompt(), []string{skillBrandGuide, skillFrontendDesign},
+			func(dir string) error { return verifyBrandLandingOutputs(repo, dir) }},
+		{scenarioLaunchKit, launchKitPrompt(), []string{skillThemeFactory, skillSlackGIF, skillPPTX},
+			func(dir string) error { return verifyLaunchKitOutputs(repo, dir) }},
+		{scenarioDocxToPPTX, docxOOXMLPrompt(), []string{skillDocx, skillPPTX}, verifyDocxOOXMLOutputs},
+		{scenarioTemplateToValidate, templateToValidatePrompt(), []string{skillTemplate, skillCreator}, verifyTemplateOutputs},
+	}
+}
+
+// A command can legitimately write to out/ without referencing a skill directory.
+// Record the observable skill usage separately, then grade the deliverables.
+func (task composedTask) evaluate(cap runCapture, result *agentCaseResult) error {
+	result.SkillChecks = &SkillChecks{
+		ExpectedSkills:         task.skills,
+		LoadedSkills:           []string{},
+		MatchedExecutionSkills: []string{},
+	}
+	for _, name := range task.skills {
+		for _, res := range cap.ToolResults {
+			if res.Name == toolSkillLoad && strings.Trim(res.Content, `"`) == "loaded: "+name {
+				result.LoadedSkills = append(result.LoadedSkills, name)
+				break
+			}
+		}
+		if requireSuccessfulSkillRun(cap, name, false) == nil {
+			result.MatchedExecutionSkills = append(result.MatchedExecutionSkills, name)
+		}
+	}
+	dir, err := cap.workspace.directory()
 	if err != nil {
-		return err
+		// A completed turn with no execution cannot have produced the files.
+		for _, call := range cap.ToolCalls {
+			if call.Name == toolWorkspaceExec || call.Name == toolSkillRun {
+				return err
+			}
+		}
+		return mismatchf("no output files produced")
 	}
-	if err := requireSuccessfulSkillRun(
-		cap,
-		skillBrandGuide,
-		debug,
-	); err != nil {
-		return fmt.Errorf("scenario brand-landing: %w", err)
-	}
-	if err := requireSuccessfulSkillRun(
-		cap,
-		skillFrontendDesign,
-		debug,
-	); err != nil {
-		return fmt.Errorf("scenario brand-landing: %w", err)
-	}
-	wsDir, err := cap.workspace.directory()
-	if err != nil {
-		return fmt.Errorf("scenario brand-landing: %w", err)
-	}
-	if err := verifyBrandLandingOutputs(repo, wsDir); err != nil {
-		return fmt.Errorf("scenario brand-landing: %w", err)
-	}
-	return nil
+	return task.verify(dir)
 }
 
 func runBrandLandingForTokenReport(
@@ -1323,112 +1347,6 @@ func runBrandLandingForTokenReport(
 		return cap, err
 	}
 	return cap, nil
-}
-
-func runScenarioLaunchKit(
-	r runner.Runner,
-	repo skillrepo.Repository,
-	debug bool,
-	progress bool,
-) error {
-	sessionID := agentSessionPrefix + "scenario-" + scenarioLaunchKit
-	msg := model.NewUserMessage(launchKitPrompt())
-	cap, err := runOnce(r, defaultUserID, sessionID, msg, debug, progress)
-	if err != nil {
-		return err
-	}
-	if err := requireSuccessfulSkillRun(
-		cap,
-		skillThemeFactory,
-		debug,
-	); err != nil {
-		return fmt.Errorf("scenario launch-kit: %w", err)
-	}
-	if err := requireSuccessfulSkillRun(
-		cap,
-		skillSlackGIF,
-		debug,
-	); err != nil {
-		return fmt.Errorf("scenario launch-kit: %w", err)
-	}
-	if err := requireSuccessfulSkillRun(
-		cap,
-		skillPPTX,
-		debug,
-	); err != nil {
-		return fmt.Errorf("scenario launch-kit: %w", err)
-	}
-	wsDir, err := cap.workspace.directory()
-	if err != nil {
-		return fmt.Errorf("scenario launch-kit: %w", err)
-	}
-	if err := verifyLaunchKitOutputs(repo, wsDir); err != nil {
-		return fmt.Errorf("scenario launch-kit: %w", err)
-	}
-	return nil
-}
-
-func runScenarioDocxToPPTX(
-	r runner.Runner,
-	debug bool,
-	progress bool,
-) error {
-	sessionID := agentSessionPrefix + "scenario-" + scenarioDocxToPPTX
-	msg := model.NewUserMessage(docxOOXMLPrompt())
-	cap, err := runOnce(r, defaultUserID, sessionID, msg, debug, progress)
-	if err != nil {
-		return err
-	}
-	if err := requireSuccessfulSkillRun(cap, skillDocx, debug); err != nil {
-		return fmt.Errorf("scenario docx: %w", err)
-	}
-	if err := requireSuccessfulSkillRun(cap, skillPPTX, debug); err != nil {
-		return fmt.Errorf("scenario docx: %w", err)
-	}
-	wsDir, err := cap.workspace.directory()
-	if err != nil {
-		return fmt.Errorf("scenario docx: %w", err)
-	}
-	if err := verifyDocxOOXMLOutputs(wsDir); err != nil {
-		return fmt.Errorf("scenario docx: %w", err)
-	}
-	return nil
-}
-
-func runScenarioTemplateToValidate(
-	r runner.Runner,
-	debug bool,
-	progress bool,
-) error {
-	sessionID := agentSessionPrefix + "scenario-" +
-		scenarioTemplateToValidate
-	msg := model.NewUserMessage(templateToValidatePrompt())
-	cap, err := runOnce(r, defaultUserID, sessionID, msg, debug, progress)
-	if err != nil {
-		return err
-	}
-	if err := requireSuccessfulSkillRun(
-		cap,
-		skillTemplate,
-		debug,
-	); err != nil {
-		return fmt.Errorf("scenario template: %w", err)
-	}
-	if err := requireSuccessfulSkillRun(
-		cap,
-		skillCreator,
-		debug,
-	); err != nil {
-		return fmt.Errorf("scenario template: %w", err)
-	}
-	wsDir, err := cap.workspace.directory()
-	if err != nil {
-		return fmt.Errorf("scenario template: %w", err)
-	}
-	if err := verifyTemplateOutputs(wsDir); err != nil {
-		return fmt.Errorf("scenario template: %w", err)
-	}
-	return nil
 }
 
 func assertSkillRun(
@@ -1509,18 +1427,10 @@ func toolResultForCall(
 	results []toolResult,
 	call runToolCall,
 ) (toolResult, bool) {
-	if strings.TrimSpace(call.ID) != "" {
-		for _, r := range results {
-			if r.ToolID == call.ID &&
-				(r.Name == toolSkillRun || r.Name == toolWorkspaceExec) {
-				return r, true
-			}
-		}
-	}
-	for i := len(results) - 1; i >= 0; i-- {
-		if results[i].Name == toolSkillRun ||
-			results[i].Name == toolWorkspaceExec {
-			return results[i], true
+	for _, r := range results {
+		if call.ID != "" && r.ToolID == call.ID &&
+			(r.Name == toolSkillRun || r.Name == toolWorkspaceExec) {
+			return r, true
 		}
 	}
 	return toolResult{}, false
@@ -1620,14 +1530,14 @@ func brandLandingPrompt() string {
 		"",
 		"Do this exactly (order matters):",
 		"1) Call skill_load for " + jsonQuote(skillBrandGuide),
-		"2) Call skill_run for the same skill: cat SKILL.md",
+		"2) Read the brand guide with a shell command (workspace_exec: cat skills/brand-guidelines/SKILL.md).",
 		"   Find the official hex codes for Dark/Light/Mid Gray/",
 		"   Light Gray/Orange/Blue/Green.",
-		"3) Call skill_run for the same skill to create:",
+		"3) Use the brand guide to create these files under the workspace root:",
 		"   - " + fileBrandTokens,
 		"   - " + fileBrandStylesCSS,
 		"4) Call skill_load for " + jsonQuote(skillFrontendDesign),
-		"5) Call skill_run for the same skill to create:",
+		"5) Apply the frontend design instructions to create:",
 		"   - " + fileBrandIndexHTML,
 		"",
 		"Requirements:",
@@ -1643,10 +1553,6 @@ func brandLandingPrompt() string {
 		"- Keep it accessible (semantic HTML, readable contrast).",
 		"- Keep all files inside the skill workspace (use out/).",
 		"- If you need Python deps, create a per-skill .venv and install.",
-		"",
-		"Important:",
-		"- For skill_run, pass only a valid shell command string.",
-		"  Do not embed JSON/YAML like 'timeout: 120' inside the command.",
 		"",
 		"When done, reply with ONLY JSON:",
 		`{"scenario":"` + scenarioBrandLanding + `","ok":true}`,

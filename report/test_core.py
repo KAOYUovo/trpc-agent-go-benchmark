@@ -197,6 +197,46 @@ class CoreReportTests(unittest.TestCase):
             self.assertIsNone(report.bench_lookup(card)[key]["overview"]["previous"])
         self.assertNotIn("gaia.accuracy", card["case_comparison"]["groups"])
 
+    def test_composed_acceptance_is_distinct_from_skill_evidence(self):
+        path = self.root / "go-benchmarks-report/summary.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["case_outcomes"]["anthropic_skills.agent_suite"] = [
+            ["docx", "doc", False], ["page", "composed", False], ["deck", "composed", False]]
+        self.write("go-benchmarks-report", data)
+        old = self.card()
+        data["case_outcomes"]["anthropic_skills.agent_suite"][1][2] = True
+        data["benchmarks"]["anthropic_skills"].update(scorer="anthropic-skills-artifact-v1", composed_cases=[
+            {"name": "page", "artifact_passed": True, "expected_skills": ["brand", "frontend"],
+             "loaded_skills": ["brand", "frontend", "brand"], "matched_execution_skills": ["brand"]},
+            {"name": "deck", "artifact_passed": False, "expected_skills": ["brand", "gif", "slides"],
+             "loaded_skills": ["brand", "gif"], "matched_execution_skills": ["brand", "gif", "slides"]}])
+        data["benchmarks"]["anthropic_skills"]["agent_case_failures"] = [
+            {"name": "deck", "group": "composed", "failure_type": "assertion_failure", "reason": "no output files produced"}]
+        self.write("go-benchmarks-report", data)
+        card = self.card(old)
+        metrics = report.metric_lookup(card)
+        main = metrics["anthropic_skills.agent_pass_rate"]
+        self.assertAlmostEqual(main["value"], 100 / 3)
+        self.assertEqual(main["comparison_reason"], "指标口径不同")
+        self.assertIsNone(main["delta"])
+        self.assertNotIn("anthropic_skills.agent_suite", card["case_comparison"]["groups"])
+        for key in ("skill_load_coverage", "skill_execution_match"):
+            score = metrics["anthropic_skills." + key]
+            self.assertEqual((score["passed"], score["n"], score["value"], score["headline"]), (4, 5, 80, False))
+        facts = report.analysis_evidence(card)
+        self.assertNotIn("anthropic_skills.history", facts)
+        self.assertNotIn("anthropic_skills.missing", facts)
+        self.assertIn("产物通过但命令未全部匹配的任务有 1 道", facts["anthropic_skills.skills"])
+        self.assertIn("组合题产物验收 1/2", facts["anthropic_skills.groups"])
+        self.assertIn("1 道未生成产物", facts["anthropic_skills.artifacts"])
+        self.assertNotIn("frontend", json.dumps(facts))
+        for view in (report.render_html(card), report.render_markdown(card)):
+            for text in ("组合题产物验收", "技能加载覆盖率", "技能执行匹配率", "未匹配到成功命令", "frontend"):
+                self.assertIn(text, view)
+        same = self.card(card)
+        self.assertEqual(report.metric_lookup(same)["anthropic_skills.agent_pass_rate"]["delta"], 0)
+        self.assertIn("anthropic_skills.history", report.analysis_evidence(same))
+
     def test_complete_rgb_uses_named_controlled_score(self):
         self.write("knowledge-zh-final", {
             "controlled_runs": 800, "controlled_graded": 800, "samples": 500, "retrieval_graded": 485,

@@ -228,6 +228,12 @@ def diagnostic_rows(rows, id_key, group_key, fields):
     return valid
 
 
+SKILL_CHECKS = (
+    ("skill_load_coverage", "技能加载覆盖率", "loaded_skills"),
+    ("skill_execution_match", "技能执行匹配率", "matched_execution_skills"),
+)
+
+
 def collect_go(c):
     data = c.load("go-benchmarks-report", "summary.json")
     benches = (data or {}).get("benchmarks") or {}
@@ -308,6 +314,15 @@ def collect_go(c):
                 coverage="2 个套件", issues=issues,
                 note=" · ".join(notes) if notes else None,
                 counts=[outcome_counts(c, ["anthropic_skills.agent_suite"], "题", group="Agent")])
+        checks = an.get("composed_cases", [])
+        if checks:
+            c.benchmarks[-1].update(scorer=an["scorer"], composed_cases=checks)
+            # Count each expected skill once per task, even if it was called repeatedly.
+            expected = sum(len(row["expected_skills"]) for row in checks)
+            for key, label, field in SKILL_CHECKS:
+                matched = sum(len(set(row["expected_skills"]).intersection(row[field])) for row in checks)
+                c.score("anthropic_skills", key, "组合题" + label, matched / expected, 1, "组合任务",
+                        n=expected, passed=matched, unit="%")
         if an.get("agent_case_failures"):
             c.benchmarks[-1]["case_failures"] = diagnostic_rows(
                 an["agent_case_failures"], "name", "group", (("failure_type", str), ("reason", str)))
@@ -1121,13 +1136,28 @@ def analysis_evidence(card):
     for key, label in (("doc", "文档读取"), ("extra", "资料选择"), ("composed", "多技能组合")):
         group = skills["groups"].get(key, {})
         if group.get("graded"):
+            if key == "composed" and skills.get("composed_cases"):
+                label = "组合题产物验收"
             groups.append("%s %d/%d" % (label, group["passed"], group["graded"]))
     if groups:
         facts["anthropic_skills.groups"] = "Anthropic Skills 通过数 · " + "，".join(groups)
-    missing = sum(r["group"] == "composed" and "missing skill execution" in (r.get("reason") or "")
-                  for r in skills.get("case_failures", []))
-    if missing:
-        facts["anthropic_skills.missing"] = "%d 道组合题缺少预期技能的执行记录" % missing
+    if skills.get("composed_cases"):
+        loaded, matched = (metrics["anthropic_skills." + key] for key, _, _ in SKILL_CHECKS)
+        passed = [r for r in skills["composed_cases"] if r["artifact_passed"]]
+        gaps = sum(bool(set(r["expected_skills"]) - set(r["matched_execution_skills"])) for r in passed)
+        facts["anthropic_skills.skills"] = (
+            "组合题按产物验收。逐题统计预期技能，加载成功 %d/%d，匹配到成功命令 %d/%d。"
+            "产物通过但命令未全部匹配的任务有 %d 道。" %
+            (loaded["passed"], loaded["n"], matched["passed"], matched["n"], gaps))
+        no_output = sum(r["group"] == "composed" and r.get("reason") == "no output files produced"
+                        for r in skills.get("case_failures", []))
+        if no_output:
+            facts["anthropic_skills.artifacts"] = "组合题中有 %d 道未生成产物，未通过验收。" % no_output
+    else:
+        missing = sum(r["group"] == "composed" and "missing skill execution" in (r.get("reason") or "")
+                      for r in skills.get("case_failures", []))
+        if missing:
+            facts["anthropic_skills.missing"] = "%d 道组合题缺少预期技能的执行记录" % missing
     rgb = benches["knowledge-zh"]
     shards = bad_shards(rgb)
     if shards:
@@ -1187,7 +1217,8 @@ actions 总共最多 3 条。先列 P0，每条针对 blocked 中的一套待补
 指出最值得复查的异常样本以及要对照的同题记录。建议仅写在 actions 中。
 
 标题点明对象和结果，正文用一句话补充对照或分项事实。中英文之间留空格，避免分号和冒号。
-用“通过率提高”“本批组合题均未通过”“部分用例缺少执行记录”等可核对的表述，按实际证据选词。
+用“通过率提高”“本批组合题均未通过”等可核对的表述，按实际证据选词。
+Anthropic Skills 组合题分开描述产物验收、技能加载和命令匹配。命令未匹配不能推断任务失败或技能未使用。
 通过率不写成满分。Token 只表示用量，不推算价格、费用或净收益。避免“变贵”“全军覆没”“显著”“大幅”等词。
 不推断未验证的原因，不把小样本推广为整体能力。缺少执行记录不等于未执行，缺判不等于答错。
 提到空答时写清是裁判还是被测模型。只有 rejudge_sources 支持使用已有回答重判。
@@ -2287,14 +2318,27 @@ def core_details(b, metrics):
                 missing = re.search(r'missing skill execution "([^"]+)"', why)
                 if missing:
                     why = "缺 " + missing[1] + " 执行记录"
+                elif why == "no output files produced":
+                    why = "未生成产物"
                 elif "no such file or directory" in why:
                     why = "找不到预期产物"
                 right.append((case["name"], why))
         result, hint = "Agent 通过率 " + headline, "Agent 合计通过 " + passed("agent_pass_rate")
-        if groups.get("composed", {}).get("total"):
-            result = "组合任务 " + left[-1][1]
-        facts = [("分组通过数", left), ("组合用例失败记录", right or [("失败记录", "无明细")])]
-        note = "主指标统计 Agent 用例。基础工具检查单列，逐题明细区分技能执行记录、产物验收和执行异常。"
+        if b.get("composed_cases"):
+            composed = groups["composed"]
+            left[-1] = ("组合题产物验收", fraction(composed["passed"], composed["graded"]))
+            checks = [(label, percent(metric(key)["value"]) + " · " + passed(key))
+                      for key, label, _ in SKILL_CHECKS]
+            facts = [("分组通过数", left), ("组合任务技能记录", checks)]
+            if right:
+                facts.append(("组合用例失败记录", right))
+            note = ("组合题按产物验收。每题的每个预期技能计一次，加载以成功返回为准，执行匹配看成功命令能否关联到该技能。"
+                    "两项辅助指标均不影响判分。")
+        else:
+            if groups.get("composed", {}).get("total"):
+                result = "组合任务 " + left[-1][1]
+            facts = [("分组通过数", left), ("组合用例失败记录", right or [("失败记录", "无明细")])]
+            note = "主指标统计 Agent 用例。基础工具检查单列，逐题明细区分技能执行记录、产物验收和执行异常。"
     elif bid == "knowledge-zh":
         expected = (("noise", "噪声鲁棒性", 300), ("reject", "拒答能力", 300),
                     ("integrate", "信息整合", 100), ("fact_detection", "错误事实识别", 100))
@@ -2766,6 +2810,12 @@ def core_chart(card, summaries):
 
 
 def record_rows(b):
+    if b.get("composed_cases"):
+        yield "组合任务逐题核查", ("用例", "产物验收", "预期技能", "未成功加载", "未匹配到成功命令"), [
+            (r["name"], "通过" if r["artifact_passed"] else "未通过", "、".join(r["expected_skills"]),
+             "、".join(s for s in r["expected_skills"] if s not in r["loaded_skills"]) or "无",
+             "、".join(s for s in r["expected_skills"] if s not in r["matched_execution_skills"]) or "无")
+            for r in b["composed_cases"]]
     if b.get("controlled_failures"):
         yield "受控问答执行失败", ("分片", "题号", "模式", "HTTP", "错误类别"), [
             (row["shard"], row["id"], row["mode"], row.get("http_status") or "—", row["error"])
