@@ -1,5 +1,10 @@
+import json
+import tempfile
 import unittest
-from score_rgb import grade, passages
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from score_rgb import grade, passages, run_case, score_cases
 
 
 class RGBScoringTest(unittest.TestCase):
@@ -24,13 +29,25 @@ class RGBScoringTest(unittest.TestCase):
 
 
 class RGBRecoveryTest(unittest.TestCase):
-    def test_single_failure_keeps_other_cases_and_retry_only_fills_holes(self):
-        import json
-        import tempfile
-        from pathlib import Path
-        from unittest.mock import Mock, patch
-        from score_rgb import score_cases
+    @patch("score_rgb.time.sleep")
+    def test_shard_saves_each_answer_before_starting_the_next(self, pause):
+        def cases():
+            yield {"id": 7}, "noise"
+            self.assertEqual(json.loads(output.read_text())["mode"], "noise")
+            yield {"id": 7}, "reject"
 
+        def answer(case):
+            row, mode = case
+            return {"id": row["id"], "mode": mode, "scores": {mode: True}}
+
+        with tempfile.TemporaryDirectory() as tmp, patch("score_rgb.run_case", side_effect=answer):
+            output = Path(tmp) / "rgb.jsonl"
+            self.assertEqual(score_cases(cases(), output), 0)
+            pause.assert_called_once_with(4)
+            self.assertEqual(len(output.read_text().splitlines()), 2)
+
+    @patch("score_rgb.time.sleep")
+    def test_single_failure_keeps_other_cases_and_retry_only_fills_holes(self, pause):
         cases = [({"id": n, "query": str(n), "positive": ["a"], "negative": ["b"],
                    "answer": "yes"}, "noise") for n in range(3)]
 
@@ -46,21 +63,23 @@ class RGBRecoveryTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch("score_rgb.requests.post", side_effect=post) as request:
             output = Path(tmp) / "rgb.jsonl"
-            score_cases(cases, output)
+            self.assertEqual(score_cases(cases, output), 1)
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(pause.call_count, 2)
             rows = {r["id"]: r for r in map(json.loads, output.read_text().splitlines())}
             self.assertEqual(set(rows), {0, 1, 2})
             self.assertEqual(rows[1], {"id": 1, "mode": "noise", "http_status": 500, "error": "rate_limited"})
             self.assertTrue(rows[0]["scores"]["noise"] and rows[2]["scores"]["noise"])
             request.side_effect = None
             request.return_value = post(None, {"question": "ok"}, 0)
-            score_cases(cases, output)
+            pause.reset_mock()
+            self.assertEqual(score_cases(cases, output), 0)
             self.assertEqual(request.call_count, 4)
+            pause.assert_not_called()
             self.assertTrue(json.loads(output.read_text().splitlines()[-1])["scores"]["noise"])
 
     def test_untrusted_body_not_archived(self):
-        from unittest.mock import Mock, patch
         import requests
-        from score_rgb import run_case
 
         case = ({"id": 1, "query": "Q", "positive": [], "negative": [], "answer": "A"}, "reject")
         with patch("score_rgb.requests.post", side_effect=requests.Timeout("secret")):

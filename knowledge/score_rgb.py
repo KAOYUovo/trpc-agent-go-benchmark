@@ -6,7 +6,7 @@ The base subset uses the authors' refined data already packaged in CI.
 import json
 import random
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 from pathlib import Path
 
 import requests
@@ -82,8 +82,8 @@ def run_case(case):
 
 
 def score_cases(cases, output):
-    # Journal each completed call before waiting for slower requests. A rerun
-    # of this shard only needs to fill holes, including earlier HTTP errors.
+    # The five CI shards already run in parallel against the same gateway.
+    # Keep one request in flight per shard and persist it before the next.
     failures = 0
     completed = set()
     if output.exists():
@@ -91,11 +91,12 @@ def score_cases(cases, output):
             result = json.loads(line)
             if "scores" in result:
                 completed.add((result["id"], result["mode"]))
-    with output.open("a", encoding="utf-8") as stream, ThreadPoolExecutor(max_workers=5) as pool:
-        pending = [pool.submit(run_case, (row, mode)) for row, mode in cases
-                   if (row["id"], mode) not in completed]
-        for future in as_completed(pending):
-            result = future.result()
+    pending = ((row, mode) for row, mode in cases if (row["id"], mode) not in completed)
+    with output.open("a", encoding="utf-8") as stream:
+        for index, case in enumerate(pending):
+            if index:
+                time.sleep(4)
+            result = run_case(case)
             stream.write(json.dumps(result, ensure_ascii=False) + "\n")
             stream.flush()
             if "error" in result:
