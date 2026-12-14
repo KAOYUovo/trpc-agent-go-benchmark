@@ -8,7 +8,9 @@ Inputs are pipeline ZIP files, or the extracted ``*-final.zip`` / ``go-benchmark
 
 For the nine-benchmark report, pass ``--meta suite=core-9``. Missing
 selected archives remain visible. Optionally pass the prior build's
-``scorecard.json`` with ``--previous`` for comparable deltas.
+``scorecard.json`` with ``--previous`` for comparable deltas. Opt in to a single
+summary request with ``--ai-summary``, ``--meta model=...``, OPENAI_BASE_URL
+and OPENAI_API_KEY. Only aggregate evidence goes to the model.
 
 Requires only the Python standard library and stays compatible with
 Python 3.6 (tlinux3_ci system python).
@@ -17,9 +19,12 @@ Python 3.6 (tlinux3_ci system python).
 import argparse
 from datetime import datetime, timedelta
 import html
+from http.client import HTTPException
 import json
 import math
+import os
 import re
+import urllib.request
 import zipfile
 import zlib
 import sys
@@ -1077,6 +1082,207 @@ def bad_shards(bench):
     shards = bench.get("shards", {})
     return sorted(set(shards.get("invalid", []) + shards.get("missing", []) +
                       [r["shard"] for r in bench.get("controlled_failures", [])]))
+
+
+def analysis_evidence(card):
+    """Only send aggregates. The ID prefix is the existing report row to link to."""
+    facts = {}
+    benches, metrics = bench_lookup(card), metric_lookup(card)
+    for bid, b in benches.items():
+        view, n = b["overview"], b["coverage_counts"]
+        score = "，%s %s" % (view["label"], view["display"]) if view["value"] is not None else ""
+        facts[bid] = "%s · %s%s，有效评分 %s" % (
+            b["label"], SCORING[b["scoring_status"]], score, fraction(n["graded"], n["planned"]))
+        if view["previous"] is not None:
+            facts[bid + ".history"] = "%s · 同口径历史基线 %s → 本次 %s" % (
+                b["label"], chart_value(metrics[b["primary_metric"]], "prev"), view["display"])
+
+    modes = []
+    for key, label in MODE_NAMES.items():
+        m = metrics.get("toolsearch.mode_" + key, {})
+        if m.get("n") and m.get("passed") is not None:
+            modes.append("%s %d/%d" % (label, m["passed"], m["n"]))
+    if modes:
+        facts["toolsearch.modes"] = "工具搜索通过数 · " + "，".join(modes)
+    ab = benches["activationbench"]
+    if ab.get("token_change_percent") is not None:
+        facts["activationbench.compare"] = "静态挂载 → 动态激活 · 通过率 %s → %s，Token %+.2f%%" % (
+            percent(metrics["activationbench.static"]["value"]), ab["overview"]["display"], ab["token_change_percent"])
+    skills = benches["anthropic_skills"]
+    groups = []
+    for key, label in (("doc", "文档读取"), ("extra", "资料选择"), ("composed", "多技能组合")):
+        group = skills["groups"].get(key, {})
+        if group.get("graded"):
+            groups.append("%s %d/%d" % (label, group["passed"], group["graded"]))
+    if groups:
+        facts["anthropic_skills.groups"] = "Anthropic Skills 通过数 · " + "，".join(groups)
+    missing = sum(r["group"] == "composed" and "missing skill execution" in (r.get("reason") or "")
+                  for r in skills.get("case_failures", []))
+    if missing:
+        facts["anthropic_skills.missing"] = "%d 道组合题缺少预期技能的执行记录" % missing
+    rgb = benches["knowledge-zh"]
+    shards = bad_shards(rgb)
+    if shards:
+        n = rgb["coverage_counts"]
+        facts["knowledge-zh.shards"] = "RGB 中文 · %d 个异常分片，受控判定 %s" % (
+            len(shards), fraction(n["graded"], n["planned"]))
+    memory = benches["memory-locomo"]
+    if memory.get("empty_answers") is not None:
+        facts["memory-locomo.answers"] = "LoCoMo 空答 %s 题，按零分计入" % number(memory["empty_answers"])
+    scores = []
+    for key, label in LOCOMO_CATEGORY.items():
+        value = metrics.get("memory-locomo.official_" + key, {}).get("value")
+        if key != "adversarial" and value is not None:
+            scores.append(label + " %.3f" % value)
+    if scores:
+        facts["memory-locomo.types"] = "LoCoMo F1 · " + "，".join(scores)
+    lme = benches["summary-lme"]
+    if lme["scoring_status"] == "complete":
+        facts["summary-lme.modes"] = "LongMemEval · " + "，".join(
+            label + " " + chart_value(metrics["summary-lme.accuracy_" + k]) for k, label in LME_NAMES.items())
+    elif lme["counts"]:
+        empty = sum(g.get("empty", 0) for g in lme["missing_by_mode"].values())
+        facts["summary-lme.judging"] = "LongMemEval · %s 份有文本的回答，裁判空答 %d 次，三组均有效 %s 题" % (
+            number(lme.get("answers")), empty, fraction(lme.get("paired"), lme["counts"][0]["expected_count"]))
+    sk = benches["skillcraft"]
+    if sk.get("token_change_percent") is not None:
+        plan = sk["counts"][0]["expected_count"]
+        facts["skillcraft.compare"] = "SkillCraft 基线组 → 进化组 · 通过 %d/%d → %d/%d，全链路 Token %+.2f%%" % (
+            sk["arm_counts"]["baseline"]["passed_tasks"], plan, sk["arm_counts"]["evolution"]["passed_tasks"],
+            plan, sk["token_change_percent"])
+    if sk["paired"]:
+        pairs = sk["pairs"]
+        facts["skillcraft.pairs"] = "%d 对任务中新增通过 %d 道，新增失败 %d 道" % (
+            sk["paired"], len(pairs["gained"]), len(pairs["lost"]))
+        if pairs["ungraded"]:
+            facts["skillcraft.pairs"] += "，另有 %d 道缺判" % len(pairs["ungraded"])
+        for key, arm, label in (("gained", "baseline", "新增通过中基线组"), ("lost", "evolution", "新增失败中进化组")):
+            changes = set(map(tuple, pairs[key]))
+            issues = [d["execution_issue"] for d in sk.get("case_diagnostics", {}).get(arm, [])
+                      if (d["task"], d["variant"]) in changes]
+            for code, name in (("timeout", "执行超时"), ("tool_iteration_limit", "达到工具调用上限")):
+                if code in issues:
+                    facts["skillcraft." + key + "." + code] = "%s有 %d/%d 道%s" % (
+                        label, issues.count(code), len(changes), name)
+    for bid, field, label in (("tau-retail", "infra_error_count", "τ² Retail 排除的基础设施异常"),
+                              ("gaia", "timed_out", "GAIA 超时并计错")):
+        if benches[bid].get(field):
+            facts[bid + ".issues"] = label + " %d 次" % benches[bid][field]
+    return facts
+
+
+ANALYSIS_PROMPT = """为工程团队写中文评测摘要，只陈述所引用证据能直接核对的本批结果。
+仅输出一个 JSON 对象，含以下三个数组。每个数组最多 3 条，证据不足时留空数组。
+benefits 仅引用 benefit_sources 中的同组对照，分别写任务通过情况和 Token 用量变化。
+concerns 选择有诊断价值的观察，优先写通过数持平时的逐题得失、用量变化、未通过的子集和执行异常。
+actions 总共最多 3 条。先列 P0，每条针对 blocked 中的一套待补评项。如有剩余名额，最多再写一条 P1，
+指出最值得复查的异常样本以及要对照的同题记录。建议仅写在 actions 中。
+
+标题点明对象和结果，正文用一句话补充对照或分项事实。中英文之间留空格，避免分号和冒号。
+用“通过率提高”“本批组合题均未通过”“部分用例缺少执行记录”等可核对的表述，按实际证据选词。
+通过率不写成满分。Token 只表示用量，不推算价格、费用或净收益。避免“变贵”“全军覆没”“显著”“大幅”等词。
+不推断未验证的原因，不把小样本推广为整体能力。缺少执行记录不等于未执行，缺判不等于答错。
+提到空答时写清是裁判还是被测模型。只有 rejudge_sources 支持使用已有回答重判。
+同批基线组仅作组间对照。只有引用 .history 证据才能谈版本变化。
+
+benefits 和 concerns 元素为 {"title":"短标题","analysis":"观察","evidence":["证据ID"]}。
+actions 元素为 {"priority":"P0或P1","title":"要做的事","analysis":"具体步骤","evidence":["证据ID"]}。
+每条逐字引用 1 至 3 个 evidence 的键，优先选最具体的证据。统计数字由页面自动展示，标题和正文不写数字、
+百分比、编号或 Markdown。标题不超过十八字，正文不超过六十字。输出前检查 actions 中 P0 和 P1 合计不超过 3 条。"""
+
+
+def analysis_input(card):
+    facts = analysis_evidence(card)
+    benches = bench_lookup(card)
+    controls = [key for key in ("activationbench.compare", "skillcraft.compare", "summary-lme.modes")
+                if key in facts and benches[key.split(".")[0]]["scoring_status"] == "complete"]
+    blocked = [k for k, b in benches.items() if b["scoring_status"] == "blocked"]
+    lme = benches["summary-lme"]
+    rejudge = []
+    if "summary-lme" in blocked and lme.get("answers") and lme["answers"] == lme["coverage_counts"]["planned"]:
+        rejudge.append("summary-lme.judging")
+    return {"evidence": facts, "benefit_sources": controls, "blocked": blocked, "rejudge_sources": rejudge}
+
+
+def request_analysis(model, data):
+    body = {"model": model, "messages": [
+        {"role": "system", "content": ANALYSIS_PROMPT},
+        {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
+        "temperature": 0.1, "max_tokens": 8192, "response_format": {"type": "json_object"}}
+    req = urllib.request.Request(os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions",
+                                 data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                 headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"],
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=180) as response:
+        result = json.load(response)
+    choice = result["choices"][0]
+    if choice["finish_reason"] != "stop":
+        raise ValueError("incomplete model response")
+    usage = result.get("usage") or {}
+    return json.loads(choice["message"]["content"]), {
+        k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if isinstance(usage, dict) and type(usage.get(k)) is int}
+
+
+ANALYSIS_SECTIONS = ("benefits", "concerns", "actions")
+
+
+def validate_analysis(items, data):
+    if not isinstance(items, dict) or set(items) != set(ANALYSIS_SECTIONS) or not any(items.values()):
+        raise ValueError("invalid analysis sections")
+    for section, rows in items.items():
+        if not isinstance(rows, list) or len(rows) > 3:
+            raise ValueError("invalid section length")
+        for row in rows:
+            fields = {"title", "analysis", "evidence"}
+            if section == "actions":
+                fields.add("priority")
+            if not isinstance(row, dict) or set(row) != fields:
+                raise ValueError("invalid analysis fields")
+            refs = row["evidence"]
+            if (not isinstance(refs, list) or not 1 <= len(refs) <= 3
+                    or not all(isinstance(k, str) and k in data["evidence"] for k in refs)):
+                raise ValueError("unknown evidence")
+            if not all(isinstance(row[k], str) and row[k].strip() for k in ("title", "analysis")):
+                raise ValueError("missing analysis text")
+            text = row["title"] + row["analysis"]
+            if len(text) > 140 or re.search(r"[\d%％<>\[\]\n]", text.replace("F1", "")):
+                raise ValueError("numbers and markup belong to the renderer")
+            if "版本" in text and not any(k.endswith(".history") for k in refs):
+                raise ValueError("missing historical comparison")
+            if re.search("重判|重新判|已有回答|已有文本", text) and not set(refs) & set(data["rejudge_sources"]):
+                raise ValueError("no evidence for rejudging")
+            if section == "benefits" and not set(refs) <= set(data["benefit_sources"]):
+                raise ValueError("missing controlled comparison")
+            if section == "actions":
+                targets = {k.split(".")[0] for k in refs}
+                if len(targets) != 1 or row["priority"] not in ("P0", "P1"):
+                    raise ValueError("invalid action")
+                if row["priority"] == "P0" and not targets <= set(data["blocked"]):
+                    raise ValueError("action has no blocked result")
+
+
+def add_analysis(card):
+    c = card["conclusions"]
+    try:
+        model = card["run"]["model"]
+        data = analysis_input(card)
+        items, usage = request_analysis(model, data)
+        validate_analysis(items, data)
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, IndexError) as err:
+        c["analysis_error"] = type(err).__name__
+        print("AI 分析未通过，使用规则总结 (%s)" % c["analysis_error"], file=sys.stderr)
+        return
+    c["analysis"] = {"model": model, "usage": usage, "items": items, "evidence": data["evidence"]}
+    findings = []
+    for key, (label, _) in zip(ANALYSIS_SECTIONS, c["findings"]):
+        lines = []
+        for row in items[key]:
+            prefix = row["priority"] + " " if "priority" in row else ""
+            facts = " · ".join(data["evidence"][ref] for ref in row["evidence"])
+            lines.append("%s%s。%s（%s）" % (prefix, row["title"], row["analysis"], facts))
+        findings.append((label, "\n".join(lines) or "暂无充分证据。"))
+    c.update(findings=findings, lines=[text for _, text in findings])
 
 
 def build_scorecard(results_dir, previous, meta, threshold):
@@ -2317,6 +2523,29 @@ main .findings>div{display:grid;grid-template-columns:max-content minmax(0,1fr);
 main .findings dt{font-size:12px;color:var(--brand);background:var(--softblue);padding:1px 7px;font-weight:550;border-radius:5px}
 main .findings .check dt{color:var(--caution);background:var(--gold)}
 main .findings .blocker dt{color:var(--danger);background:var(--rose)}
+main .brief h3 .chip{display:inline-block;margin-left:9px;vertical-align:middle}
+main .analysis{gap:0}
+main .analysis>div{border-top:1px solid var(--edge);padding:10px 0;gap:14px}
+main .analysis>div:last-child{padding-bottom:0}
+main .analysis dt{align-self:start}
+main .analysis>div:first-child dt{color:var(--positive);background:var(--mint)}
+main .insight+.insight{margin-top:9px}
+main .insight strong{font-size:13.5px;margin-right:10px}
+main .priority{display:inline-block;font-size:11px;font-weight:650;padding:0 5px;border-radius:4px;margin-right:6px}
+main .priority.P0{background:var(--rose);color:var(--danger)}
+main .priority.P1{background:var(--gold);color:var(--caution)}
+main .sources{display:flex;flex-wrap:wrap;gap:2px 16px;margin-top:2px}
+main .sources a,main .return{color:var(--brand);text-decoration:none;font-size:12.5px}
+main .sources a{color:var(--soft)}
+main .sources a:after{content:" ↘";color:var(--brand);font-size:12px}
+main .sources a:hover,main .sources .stat{color:var(--brand)}
+main .sources .stat{font-weight:600;white-space:nowrap}
+main .sources a:hover,main .return:hover{text-decoration:underline}
+main .bench:target>summary{box-shadow:inset 3px 0 var(--brand)}
+main .bench,.brief{scroll-margin-top:12px}
+main .return{display:inline-block;margin:0 18px 12px}
+main .jump{color:var(--brand);text-decoration:none;font-weight:500;margin-left:6px}
+main .jump:hover{text-decoration:underline}
 main .graph{--bar:light-dark(#3869db,#8cb6ff);--hatching:repeating-linear-gradient(-45deg,var(--bar) 0 4px,color-mix(in srgb,var(--bar) 49%,var(--paper)) 4px 7px)}
 main .graph .headrow{padding:14px 18px 3px}
 main .keys{display:flex;gap:6px 16px;font-size:12px;color:var(--soft);flex-wrap:wrap}
@@ -2364,6 +2593,11 @@ main .readout strong{color:var(--ink);font-weight:600}
  main .brief .tagline{font-size:13.5px}
  main .findings>div{gap:7px}
  main .findings dt{padding-inline:5px}
+ main .analysis>div{display:block}
+ main .analysis dt{display:inline-block;margin-bottom:7px}
+ main .insight strong{display:block;margin-bottom:2px}
+ main .sources{margin-top:4px}
+ main .insight+.insight{margin-top:12px}
  main .plot{margin-inline:9px}
  main .keys{gap:5px 10px}
 }
@@ -2428,6 +2662,9 @@ actions.forEach(button=>button.addEventListener("click",()=>{
  title.textContent=active?button.dataset.name:"读图";
  note.textContent=active?button.dataset.note:initial;
 }));
+document.querySelectorAll(".sources a").forEach(link=>link.addEventListener("click",()=>{
+ document.getElementById(link.hash.slice(1)).open=true;
+}));
 </script>
 """
 
@@ -2480,7 +2717,7 @@ def core_notes(b, result, hint, facts, note):
 
 def core_chart(card, summaries):
     metrics = metric_lookup(card)
-    parts = ['<section class="panel graph" aria-label="九套评测主指标柱状图">'
+    parts = ['<section class="panel graph" id="chart" aria-label="九套评测主指标柱状图">'
              '<div class="headrow"><h3>主指标概览 <small>按各项满分折算柱高</small></h3><div class="keys">']
     if any(b["overview"]["previous"] is not None for b in card["benchmarks"]):
         parts.append('<span><i class="prior"></i>历史基线</span>')
@@ -2571,7 +2808,31 @@ def core_row(card, b, dim, detail, facts):
         ms = [m for m in card["metrics"] if m["bench"] == bid]
         p.append(benchmark_detail(card, detail, b, ms))
         p.append('</details>')
+    if "analysis" in card["conclusions"]:
+        p.append('<a href="#conclusions" class="return">↑ 返回报告结论</a>')
     return "".join(p) + '</details>'
+
+
+def analysis_label(c):
+    if "analysis_error" in c:
+        return "规则总结 · AI 分析不可用"
+    if "analysis" in c:
+        ai = c["analysis"]
+        tokens = ai["usage"].get("total_tokens")
+        return "AI 分析 · %s" % ai["model"] + (" · %s Token" % number(tokens) if tokens else "")
+    return ""
+
+
+def render_insight(row, facts):
+    p = ['<div class="insight"><strong>']
+    if "priority" in row:
+        p.append('<span class="priority %s">%s</span>' % (row["priority"], row["priority"]))
+    p.append('%s</strong>%s<div class="sources">' % (esc(row["title"]), esc(row["analysis"])))
+    for ref in row["evidence"]:
+        text = re.sub(r"(?<!\w)[+-]?\d[\d,]*(?:\.\d+)?(?:%| */ *\d[\d,]*)?",
+                      r'<span class="stat">\g<0></span>', esc(facts[ref]))
+        p.append('<a href="#row-%s" title="展开评测明细">%s</a>' % (esc(ref.split(".")[0]), text))
+    return "".join(p) + '</div></div>'
 
 
 def render_core_html(card):
@@ -2588,12 +2849,20 @@ def render_core_html(card):
          (esc(run.get("build_num") or "—"), esc(run.get("source") or "观察模式"))]
     for label in core_header(run, previous):
         p.append('<span%s>%s</span>' % (' class="ok"' if label == "蓝盾构建成功" else "", esc(label)))
-    p.append('</div></header><div class="body"><section class="panel brief" aria-label="报告结论">'
-             '<div class="headrow"><h3>报告结论</h3><div class="statusrow">')
+    source = analysis_label(c)
+    badge = '<span class="chip">%s</span>' % esc(source) if source else ""
+    p.append('</div></header><div class="body"><section class="panel brief" id="conclusions" aria-label="报告结论">'
+             '<div class="headrow"><h3>报告结论%s</h3><div class="statusrow">' % badge)
     p.extend('<span class="t-%s">%s</span>' % pair for pair in zip(("good", "warn", "bad"), core_status(c["counts"])))
-    p.append('</div></div><p class="tagline">%s</p><dl class="findings">' % esc(c["verdict"]))
-    for css, (label, text) in zip(("", "check", "blocker"), c["findings"]):
-        content = re.sub(r"(\d+(?:\.\d+)?%|通过 \d+/\d+|\d+ 个分片|\d+ 次裁判空答)", r"<b>\1</b>", esc(text))
+    ai = c.get("analysis")
+    if ai:
+        p.append('<a class="jump" href="#chart">看柱状图 ↓</a>')
+    p.append('</div></div><p class="tagline">%s</p><dl class="findings%s">' % (esc(c["verdict"]), " analysis" if ai else ""))
+    for key, css, (label, text) in zip(ANALYSIS_SECTIONS, ("", "check", "blocker"), c["findings"]):
+        if ai:
+            content = "".join(render_insight(row, ai["evidence"]) for row in ai["items"][key]) or esc(text)
+        else:
+            content = re.sub(r"(\d+(?:\.\d+)?%|通过 \d+/\d+|\d+ 个分片|\d+ 次裁判空答)", r"<b>\1</b>", esc(text))
         p.append('<div class="%s"><dt>%s</dt><dd>%s</dd></div>' % (css, label, content))
     p.append('</dl></section>')
     p.append(core_chart(card, summaries))
@@ -2617,7 +2886,11 @@ def render_core_markdown(card):
     lines = ["# trpc-agent-go 评测报告 #%s %s" % (esc(run.get("build_num") or "—"), esc(run.get("source"))), "",
              " · ".join(esc(v) for v in core_header(run, card["previous_run"])), "", "## 报告结论", "",
              " · ".join(core_status(c["counts"])), "", esc(c["verdict"]), ""]
-    lines.extend("- **%s**　%s" % (k, esc(v)) for k, v in c["findings"])
+    source = analysis_label(c)
+    if source:
+        lines.extend([esc(source), ""])
+    for k, v in c["findings"]:
+        lines.append("- **%s**　%s" % (k, esc(v).replace("\n", "\n  - ")))
 
     def table(headings, rows):
         lines.extend(["", "| " + " | ".join(headings) + " |", "|" + "---|" * len(headings)])
@@ -2833,6 +3106,7 @@ def main(argv=None):
     ap.add_argument("--previous", help="scorecard.json of the previous build")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--gate-mode", choices=("observe",), default="observe")
+    ap.add_argument("--ai-summary", action="store_true", help="Ask the configured model to analyze core-9 aggregates once")
     ap.add_argument("--threshold", type=float, default=2.0, help="score change (0-100) treated as significant")
     ap.add_argument("--meta", action="append", default=[], help="KEY=VALUE run metadata")
     args = ap.parse_args(argv)
@@ -2852,6 +3126,8 @@ def main(argv=None):
         baseline.update(used_build=None, reason="历史评分卡中的比较数据无效。")
     card["baseline"] = baseline
     card["conclusions"] = conclusions(card)
+    if args.ai_summary and card.get("core"):
+        add_analysis(card)
     card["gate"] = {"mode": args.gate_mode, "failures": []}
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)

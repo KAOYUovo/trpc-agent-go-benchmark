@@ -1,7 +1,10 @@
+import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import build_report as report
 
@@ -99,6 +102,82 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(skill["pairs"]["gained"], [("b", "s2")])
         self.assertEqual(skill["pairs"]["lost"], [("a", "s1")])
         self.assertEqual(skill["pairs"]["ungraded"], [("c", "")])
+
+    def test_analysis_uses_aggregate_evidence_and_matched_tasks_only(self):
+        card = self.card()
+        sk = report.bench_lookup(card)["skillcraft"]
+        sk["case_diagnostics"] = {"evolution": [
+            {"task": "a", "variant": "s1", "execution_issue": "tool_iteration_limit"},
+            {"task": "a", "variant": "s2", "execution_issue": "tool_iteration_limit"},
+            {"task": "c", "variant": "", "execution_issue": "timeout"}]}
+        sk["failure_details"]["skillcraft.evolution_pass"] = [{"reason": "raw private log"}]
+        data = report.analysis_input(card)
+        facts = data["evidence"]
+        self.assertTrue(set(report.CORE) <= set(facts))
+        self.assertEqual(data["benefit_sources"], ["activationbench.compare"])
+        self.assertEqual(data["rejudge_sources"], ["summary-lme.judging"])
+        self.assertIn("新增通过 1 道，新增失败 1 道", facts["skillcraft.pairs"])
+        self.assertIn("1/1", facts["skillcraft.lost.tool_iteration_limit"])
+        self.assertNotIn("skillcraft.lost.timeout", facts)
+        self.assertNotIn("raw private log", json.dumps(data))
+        self.assertNotIn("gaia.history", facts)
+        self.assertNotIn("summary-lme.modes", facts)
+        self.assertIn("gaia.history", report.analysis_evidence(self.card(card)))
+        report.bench_lookup(card)["summary-lme"]["answers"] -= 1
+        self.assertEqual(report.analysis_input(card)["rejudge_sources"], [])
+
+    def test_single_analysis_request_and_clickable_evidence(self):
+        card = self.card()
+        items = {"benefits": [{"title": "动态激活", "analysis": "本批任务用量下降。",
+                               "evidence": ["activationbench.compare"]}],
+                 "concerns": [], "actions": [{"priority": "P0", "title": "核对裁判", "analysis": "使用回答重判。",
+                                              "evidence": ["summary-lme.judging"]}]}
+        result = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(items)}}],
+                  "usage": {"total_tokens": 91}}
+        with patch.dict("os.environ", OPENAI_BASE_URL="https://example.invalid/v1/", OPENAI_API_KEY="test-secret"), \
+                patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(result).encode())) as send:
+            report.add_analysis(card)
+        send.assert_called_once()
+        req = send.call_args[0][0]
+        self.assertEqual(req.full_url, "https://example.invalid/v1/chat/completions")
+        self.assertEqual(json.loads(req.data)["model"], "test")
+        self.assertNotIn(b"test-secret", req.data)
+        self.assertNotIn("test-secret", json.dumps(card))
+        html = report.render_html(card)
+        for text in (re.sub(r"<[^>]+>", "", html), report.render_markdown(card)):
+            for value in ("AI 分析 · test · 91 Token", "本批任务用量下降。", "Token -75.00%", "使用回答重判。"):
+                self.assertIn(value, text)
+        self.assertIn('href="#row-activationbench"', html)
+        self.assertIn('href="#row-summary-lme"', html)
+
+    def test_analysis_rejects_unsupported_claims(self):
+        data = report.analysis_input(self.card())
+        for key, ref, text in [("benefits", "skillcraft.compare", "收益明确"),
+                               ("concerns", "gaia", "新版本退化"),
+                               ("concerns", "skillcraft.pairs", "缺判任务已有回答可重判"),
+                               ("concerns", "unknown", "核查输入"),
+                               ("concerns", "activationbench", "多通过 9 题"),
+                               ("concerns", "toolsearch", "<script>"),
+                               ("actions", "toolsearch", "请先检查执行日志")]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                row = {"title": "分析", "analysis": text, "evidence": [ref]}
+                if key == "actions":
+                    row["priority"] = "P0"
+                items = dict(benefits=[], concerns=[], actions=[])
+                items[key].append(row)
+                report.validate_analysis(items, data)
+
+    def test_analysis_failure_keeps_labeled_rule_report_without_retry(self):
+        for error in (TimeoutError(), ValueError("bad response")):
+            card = self.card()
+            original = card["conclusions"]["findings"]
+            with patch.object(report, "request_analysis", side_effect=error) as ask, patch("sys.stderr", io.StringIO()):
+                report.add_analysis(card)
+            ask.assert_called_once()
+            self.assertEqual(card["conclusions"]["findings"], original)
+            for text in (report.render_html(card), report.render_markdown(card)):
+                self.assertIn("规则总结", text)
+                self.assertIn("动态激活比静态挂载", text)
 
     def test_only_comparable_complete_results_get_previous_bars(self):
         self.lme(True)
