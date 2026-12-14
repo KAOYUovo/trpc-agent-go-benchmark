@@ -30,7 +30,7 @@ import (
 const (
 	autoAppName = "memory-eval-auto"
 
-	autoQAMaxTokens         = 256
+	autoQAMaxTokens         = 1024
 	autoQAMaxToolIterations = 10
 )
 
