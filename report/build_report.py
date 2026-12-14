@@ -845,6 +845,8 @@ def benchmark_change(bench, metrics, previous_run):
         reason = "无基线"
     elif bench.get("prev_status") in (None, "missing", "failed"):
         reason = "基线缺失" if bench.get("prev_status") != "failed" else "基线执行失败"
+    elif bench.get("reference_scores"):
+        reason = "本次仅有参考分"
     elif not primary:
         reason = "未配置主指标"
     else:
@@ -893,6 +895,8 @@ CORE = {
 SCORING = {"complete": "评分完整", "execution_error": "执行异常", "blocked": "待补评", "missing": "缺少结果"}
 MODE_NAMES = {"none": "全量挂载", "keyword": "关键词", "embedding": "向量", "dispatch": "统一调用"}
 LME_NAMES = {"long_context": "完整历史", "summary": "普通摘要", "summary_ondemand": "摘要加回查"}
+RGB_PLAN = (("noise", "噪声鲁棒性", 300), ("reject", "拒答能力", 300),
+            ("integrate", "信息整合", 100), ("fact_detection", "错误事实识别", 100))
 
 
 def verdict_counts(index):
@@ -956,6 +960,43 @@ def evaluation_status(b, complete):
     return "complete", ""
 
 
+def reference_scores(b, metrics, cases):
+    """Keep partial measurements separate from the metrics used for comparisons."""
+    bid = b["id"]
+    if not b["counts"]:
+        return {}
+    if bid in ("knowledge-zh", "summary-lme", "tau-retail", "memory-locomo"):
+        # These aggregates already exclude ungraded answers. In particular, τ²
+        # averages per-task pass^k, not the success rate across all simulations.
+        scores = {k: m for k, m in metrics.items() if m["bench"] == bid and m["kind"] == "score" and m["n"]}
+        if bid == "memory-locomo" and b["primary_metric"] not in scores:
+            n = sum(m["n"] for m in scores.values())
+            if n:
+                mean = sum(m["value"] * m["n"] for m in scores.values()) / n
+                scores[b["primary_metric"]] = dict(bench=bid, label="LoCoMo 逐题平均分", value=mean,
+                                                   scale=1, unit="0–1", n=n)
+        return scores
+
+    # Runner totals can count a failed request as a wrong answer. Use the same
+    # unique case verdicts as the coverage counters, including genuine failures.
+    scores = {}
+    for key, rows in cases.items():
+        if not key.startswith(bid + "."):
+            continue
+        counts = verdict_counts(rows)
+        n, passed = counts["graded"], counts["passed"]
+        if n:
+            name = b["primary_metric"] if bid == "anthropic_skills" else key
+            scores[name] = dict(bench=bid, label=CASE_SERIES[key][1], value=100 * passed / n,
+                                scale=100, unit="%", n=n, passed=passed)
+    if bid == "toolsearch" and scores:
+        n = sum(m["n"] for m in scores.values())
+        passed = sum(m["passed"] for m in scores.values())
+        scores[b["primary_metric"]] = dict(bench=bid, label="会话通过率", value=100 * passed / n,
+                                           scale=100, unit="%", n=n, passed=passed)
+    return scores
+
+
 def prepare_core(c, benches):
     metrics = {m["id"]: m for m in c.metrics}
     cases = {key: index_case_rows(rows) for key, rows in c.case_outcomes.items()}
@@ -1004,7 +1045,8 @@ def prepare_core(c, benches):
             b["successful_simulations"] = verdict_counts(trials)["passed"] if trials else None
             b["invalid_tasks"] = sorted({cid for (cid, _), result in trials.items() if result is None})
         b["scoring_status"], b["scoring_reason"] = evaluation_status(b, complete)
-    # Keep the cases and diagnostics, but never export a partial score or compare it later.
+        if b["scoring_status"] != "complete":
+            b["reference_scores"] = reference_scores(b, metrics, cases)
     c.metrics = [m for m in c.metrics if benches[m["bench"]]["scoring_status"] == "complete"]
     for m in c.metrics:
         m["headline"] = m["id"] == benches[m["bench"]]["primary_metric"]
@@ -1042,13 +1084,27 @@ def chart_value(metric, field="value"):
 def core_overview(card):
     metrics = metric_lookup(card)
     for b in card["benchmarks"]:
-        m = metrics.get(b["primary_metric"], {})
+        m = b.get("reference_scores", metrics).get(b["primary_metric"], {})
+        reference = bool(m) and b["scoring_status"] != "complete"
         score = m.get("value")
         previous = m.get("prev") if score is not None and m.get("delta") is not None else None
         b["overview"] = {"metric": b["primary_metric"], "label": CORE[b["id"]][2],
                          "value": score, "scale": m.get("scale"), "unit": m.get("unit"),
+                         "is_reference": reference,
                          "previous": previous, "delta": m.get("delta") if previous is not None else None,
                          "display": chart_value(m) if score is not None else "—"}
+        if reference:
+            # The bar represents one group, while the coverage column covers the whole benchmark.
+            graded, planned = m["n"], b["coverage_counts"]["planned"]
+            if b["id"] in ("activationbench", "summary-lme", "skillcraft"):
+                planned = b["counts"][1]["expected_count"]
+            elif b["id"] == "knowledge-zh":
+                planned = RGB_PLAN[0][2]
+            elif b["id"] == "tau-retail":
+                graded = b["valid_simulations"]
+            if b["id"] == "activationbench":
+                b["overview"]["label"] = "动态通过率"
+            b["overview"].update(graded=graded, planned=planned)
     benches = bench_lookup(card)
     ab, sk = benches["activationbench"], benches["skillcraft"]
 
@@ -1126,7 +1182,7 @@ def core_conclusions(card):
                 verdict += baseline["reason"]
     if priority:
         top = priority[0]
-        verdict = "%s %s，暂不出分。" % (top["label"], top["scoring_reason"]) + verdict
+        verdict = "%s %s。" % (top["label"], top["scoring_reason"]) + verdict
     elif counts["missing"]:
         verdict = "有 %d 项未取得完整结果。" % counts["missing"] + verdict
     gains, attention, actions = [], [], []
@@ -1189,7 +1245,7 @@ def analysis_evidence(card):
         if not b["counts"]:
             continue
         view, n = b["overview"], b["coverage_counts"]
-        score = "，%s %s" % (view["label"], view["display"]) if view["value"] is not None else ""
+        score = "，%s %s" % (view["label"], view["display"]) if b["scoring_status"] == "complete" else ""
         facts[bid] = "%s · %s%s，有效评分 %s" % (
             b["label"], SCORING[b["scoring_status"]], score, fraction(n["graded"], n["planned"]))
         if b["scoring_reason"]:
@@ -2359,6 +2415,16 @@ def show_metric(m, digits=3):
     return fmt(m["value"], m["unit"], digits)
 
 
+def reference_tag(view):
+    return "参考 %s/%s" % (view["graded"], view["planned"]) if view["planned"] else "参考 %s 条" % view["graded"]
+
+
+def annotated_score(view):
+    if view["is_reference"]:
+        return "%s（%s）" % (view["display"], reference_tag(view))
+    return view["display"]
+
+
 def core_details(b, metrics):
     """A single set of plain-text facts for HTML and Markdown."""
     bid = b["id"]
@@ -2377,7 +2443,6 @@ def core_details(b, metrics):
         if bid == "activationbench":
             for name, label in (("static", "静态"), ("dynamic", "动态")):
                 values = b["groups"][name]
-                right.append((label + "已判用例通过数", number(values["passed"])))
                 right.append((label + "未获判定", number(values["total"] - values["graded"])))
         if bid == "knowledge-zh":
             right.append(("涉及异常的分片", number(len(bad_shards(b)))))
@@ -2399,13 +2464,29 @@ def core_details(b, metrics):
                            ("judge_errors", "其中裁判异常")):
             if b.get(key):
                 right.append((label, "%d 次" % b[key]))
-        facts = [("有效评分 / 计划", left)]
+        references = []
+        for key, m in b["reference_scores"].items():
+            rate = m["unit"] == "%" or key.startswith("tau-retail.pass_hat_")
+            value = chart_value(m) if rate else show_metric(m)
+            if m.get("passed") is not None:
+                support = fraction(m["passed"], m["n"])
+            elif bid == "tau-retail":
+                support = number(m["n"]) + (" 个任务" if rate else " 次模拟")
+            else:
+                support = number(m["n"]) + " 题"
+            references.append((m["label"], value + " · " + support))
+        facts = [("参考分 · 仅统计有效判定", references)] if references else []
+        facts.append(("有效评分 / 计划", left))
         if right:
             facts.append(("异常与判定", right))
-        note = "本项不出正式成绩，不与基线比较。"
+        view = b["overview"]
+        result = view["label"] + " " + annotated_score(view) if view["is_reference"] else "—"
+        if references and not view["is_reference"]:
+            reason += "，%s暂无判定，分项见明细" % view["label"]
+        note = "参考分不与历史基线比较。" if references else "主指标暂无有效判定。"
         if b.get("extraction_errors"):
             note += "记忆提取按后台任务计数，无法直接换算为受影响的题数。"
-        return "—", reason, facts, note
+        return result, reason, facts, note
 
     def metric(key):
         return metrics.get(bid + "." + key, {})
@@ -2486,10 +2567,8 @@ def core_details(b, metrics):
             facts = [("分组通过数", left), ("组合用例失败记录", right or [("失败记录", "无明细")])]
             note = "主指标统计 Agent 用例。基础工具检查单列，逐题明细区分技能执行记录、产物验收和执行异常。"
     elif bid == "knowledge-zh":
-        expected = (("noise", "噪声鲁棒性", 300), ("reject", "拒答能力", 300),
-                    ("integrate", "信息整合", 100), ("fact_detection", "错误事实识别", 100))
         left = []
-        for key, label, total in expected:
+        for key, label, total in RGB_PLAN:
             n = metric(key).get("n") or 0
             value = passed(key) + " 正确" if n else ""
             if n < total:
@@ -2660,6 +2739,9 @@ main .line:last-child{border:0}
 main .line dt{color:var(--soft)}
 main .line dd{text-align:right;font-weight:550}
 main .facts .footline{grid-column:1/-1;padding:8px 12px;background:var(--quiet);border-radius:6px;font-size:12.5px;color:var(--soft)}
+@container bench (min-width:1000px){
+ main .facts.with-reference:has(section:nth-child(3)){grid-template-columns:1.25fr 1fr 1fr}
+}
 main footer{display:flex;flex-wrap:wrap;gap:6px 16px;justify-content:space-between;font-size:12px;color:var(--soft);margin:12px 2px 0}
 @container bench (max-width:850px){
  main .body{padding:12px}
@@ -2721,12 +2803,14 @@ main .bench,.brief{scroll-margin-top:12px}
 main .return{display:inline-block;margin:0 18px 12px}
 main .jump{color:var(--brand);text-decoration:none;font-weight:500;margin-left:6px}
 main .jump:hover{text-decoration:underline}
-main .graph{--bar:light-dark(#3869db,#8cb6ff);--hatching:repeating-linear-gradient(-45deg,var(--bar) 0 4px,color-mix(in srgb,var(--bar) 49%,var(--paper)) 4px 7px)}
+main .graph{--bar:light-dark(#3869db,#8cb6ff);--ref:light-dark(#cc801a,#eeba63);--hatching:repeating-linear-gradient(-45deg,var(--ref) 0 4px,color-mix(in srgb,var(--ref) 49%,var(--paper)) 4px 7px)}
 main .graph .headrow{padding:14px 18px 3px}
 main .keys{display:flex;gap:6px 16px;font-size:12px;color:var(--soft);flex-wrap:wrap}
 main .keys span{display:inline-flex;align-items:center;gap:6px}
 main .keys i{width:12px;height:10px;display:inline-block;border-radius:2px;background:var(--bar)}
-main .keys .needs{color:var(--caution)}
+main .keys i.reference,main .reference .column.current{background:var(--hatching)}
+main .reference .point,main .bar-label .ref-tag{color:var(--caution);font-weight:600}
+main .bar-label .ref-tag{overflow-wrap:normal;text-wrap:balance}
 main .plot{--high:137px;position:relative;margin:31px 15px 0 58px;display:grid;grid-template-columns:repeat(9,minmax(0,1fr));isolation:isolate}
 main .scale{position:absolute;inset:0 0 auto;height:var(--high);pointer-events:none;z-index:-1}
 main .scale span{position:absolute;width:100%;left:0;height:1px;background:var(--edge);display:block}
@@ -2742,6 +2826,10 @@ main .state.miss.execution_error,main .bar-action.miss.execution_error .point{co
 main .bar-action.miss .point{bottom:38%;padding:3px 7px;border-radius:5px;background:var(--gold);font-size:12px;color:var(--caution);font-weight:550}
 main .bar-label{font-size:12px;line-height:1.45;font-weight:600;display:block;padding:9px 1px 6px}
 main .bar-label small{display:block;font-size:11.5px;color:var(--soft);font-weight:400;margin-top:2px}
+@container bench (min-width:711px) and (max-width:1000px){
+ main .bar-label small:first-child{min-height:2.9em;text-wrap:balance}
+ main .bar-label .ref-tag{width:min-content;margin-inline:auto}
+}
 main .readout{font-size:12.5px;background:var(--quiet);display:flex;align-items:baseline;gap:3px 10px;flex-wrap:wrap;color:var(--soft);margin:7px 16px 14px;padding:8px 11px;border-radius:6px;min-height:36px}
 main .readout strong{color:var(--ink);font-weight:600}
 @container bench (max-width:915px){
@@ -2875,8 +2963,8 @@ def core_notes(b, result, hint, facts, note):
     """Concise, accessible chart readout including the actual denominator."""
     counts = b["coverage_counts"]
     if b["scoring_status"] != "complete":
-        coverage = "有效评分 %s。" % fraction(counts["graded"], counts["planned"]) if b["counts"] else ""
-        return coverage + hint + "。" + note
+        coverage = "整项有效评分 %s。" % fraction(counts["graded"], counts["planned"]) if b["counts"] else ""
+        return (result + "。" if result != "—" else "") + coverage + hint + "。" + note
     pieces = ["有效评分 %s %s。" % (fraction(counts["graded"], counts["planned"]), CORE[b["id"]][3])]
     if result != "—":
         pieces.append(result + "。")
@@ -2899,8 +2987,11 @@ def core_chart(card, summaries):
              '<div class="headrow"><h3>主指标概览 <small>按各项满分折算柱高</small></h3><div class="keys">']
     if any(b["overview"]["previous"] is not None for b in card["benchmarks"]):
         parts.append('<span><i class="prior"></i>历史基线</span>')
-    parts.append('<span><i></i>评分完整</span>'
-                 '<span class="needs">评分不完整时留空</span></div></div>'
+    parts.append('<span><i></i>评分完整</span>')
+    has_reference = any(b["overview"]["is_reference"] for b in card["benchmarks"])
+    if has_reference:
+        parts.append('<span><i class="reference"></i>参考分 · 主指标有效数 / 计划数</span>')
+    parts.append('</div></div>'
                  '<div class="plot" role="group" aria-label="选择任意一项查看样本数和统计口径">'
                  '<div class="scale" aria-hidden="true">')
     for value in range(100, -1, -25):
@@ -2918,6 +3009,10 @@ def core_chart(card, summaries):
         elif card.get("previous_run") and metric.get("comparison_reason"):
             note += "历史对比已跳过，%s。" % metric["comparison_reason"]
         state = "full" if view["value"] is not None else "miss " + b["scoring_status"]
+        tag = ""
+        if view["is_reference"]:
+            state = "reference"
+            tag = '<small class="ref-tag">%s</small>' % esc(reference_tag(view))
         height = view["value"] * 100 / view["scale"] if view["value"] is not None else 0
         top = max(height, view["previous"] * 100 / view["scale"]) if compare else height
         parts.append('<button type="button" class="bar-action %s" aria-pressed="false" '
@@ -2928,10 +3023,11 @@ def core_chart(card, summaries):
                          (view["previous"] * 100 / view["scale"], esc(chart_value(metric, "prev"))))
         if view["value"] is not None:
             parts.append('<span class="column current"></span>')
-        parts.append('<span class="point">%s</span></span><span class="bar-label">%s<small>%s</small></span></button>' %
-                     (esc(view["display"] if view["value"] is not None else SCORING[b["scoring_status"]]), short, label))
+        parts.append('<span class="point">%s</span></span><span class="bar-label">%s<small>%s</small>%s</span></button>' %
+                     (esc(view["display"] if view["value"] is not None else SCORING[b["scoring_status"]]), short, label, tag))
+    guide = "参考分只统计有效判定，不与历史基线比较。点击柱子查看异常原因。" if has_reference else "选择柱子可查看样本数。"
     parts.append('</div><div class="readout" aria-live="polite" aria-atomic="true"><strong>读图</strong>'
-                 '<span>柱顶保留原始单位。LoCoMo 满分为 1，各项只与自身历史比较。选择柱子可查看样本数。</span></div></section>')
+                 '<span>柱顶保留原始单位，LoCoMo 满分为 1。%s</span></div></section>' % guide)
     return "".join(parts)
 
 
@@ -2978,7 +3074,7 @@ def core_row(card, b, dim, detail, facts):
          '<span class="cover">%s<small>%s</small></span><span class="state %s">%s</span></summary>' %
          (bid, dim, CORE[bid][1], esc(b["label"]), " t-bad" if red else "", esc(main), esc(hint),
           fraction(counts["graded"], counts["planned"]), CORE[bid][3], state, SCORING[status])]
-    p.append('<div class="facts">')
+    p.append('<div class="facts%s">' % (" with-reference" if b.get("reference_scores") else ""))
     for title, rows in groups:
         p.append('<section><h3>%s</h3><dl>' % esc(title))
         p.extend('<div class="line"><dt>%s</dt><dd>%s</dd></div>' % (esc(k), esc(v)) for k, v in rows)
@@ -3092,8 +3188,10 @@ def render_core_markdown(card):
         if view["previous"] is not None:
             before, delta = chart_value(m, "prev"), metric_change(m)
         overview.append((b["label"], SCORING[b["scoring_status"]], fraction(counts["graded"], counts["planned"]),
-                         view["label"], view["display"], before, delta))
+                         view["label"], annotated_score(view), before, delta))
     table(("Benchmark", "评分状态", "有效评分 / 计划", "代表指标", "本次", "基线", "变化"), overview)
+    if any(b["overview"]["is_reference"] for b in card["benchmarks"]):
+        lines.extend(["参考分旁标注主指标的有效数 / 计划数，表中「有效评分 / 计划」统计整套评测。", ""])
     for b in card["benchmarks"]:
         result, hint, facts, note = core_details(b, metrics)
         lines.extend(["## " + b["label"], "", esc(result + " · " + hint), ""])

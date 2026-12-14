@@ -96,11 +96,12 @@ class CoreReportTests(unittest.TestCase):
         benches = report.bench_lookup(card)
         self.assertEqual(card["conclusions"]["counts"], dict(complete=5, execution_error=2, blocked=2, missing=0))
         self.assertEqual(benches["summary-lme"]["coverage_counts"], dict(ran=6, graded=5, planned=6))
-        self.assertIsNone(benches["summary-lme"]["overview"]["value"])
+        lme = benches["summary-lme"]["overview"]
+        self.assertEqual((lme["display"], lme["is_reference"], lme["graded"], lme["planned"]), ("100%", True, 1, 2))
         self.assertIsNone(benches["knowledge-zh"]["overview"]["value"])
         self.assertEqual(benches["memory-locomo"]["overview"]["display"], "0.000")
         self.assertEqual(benches["gaia"]["overview"]["display"], "0%")
-        self.assertEqual(benches["tau-retail"]["overview"]["display"], "—")
+        self.assertEqual(benches["tau-retail"]["overview"]["display"], "73.10%")
         self.assertEqual(benches["tau-retail"]["execution_errors"], 1)
         self.assertEqual(benches["tau-retail"]["missing_judgments"], 0)
         self.assertEqual(benches["summary-lme"]["missing_judgments"], 1)
@@ -109,13 +110,16 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(benches["gaia"]["issues"], ["超时 1 题"])
         for out in (report.render_html(card), report.render_markdown(card)):
             self.assertNotIn("整体稳定", out)
-            self.assertNotIn("73.10%", out)
-            self.assertNotIn("部分有效", out)
+            self.assertIn("73.10%（参考 3/4）", out)
+            self.assertIn("100%（参考 1/2）", out)
+            self.assertIn("85.00% · 85 / 100", out)
+            self.assertNotIn("暂不出分", out)
             for text in ("5 项评分完整", "2 项执行异常", "2 项待补评", "100 / 800", "1 题超时", "裁判空答"):
                 self.assertIn(text, out)
         rendered = report.render_html(card)
         self.assertNotIn('class="column prior"', rendered)
-        self.assertEqual(rendered.count('class="column current"'), 5)
+        self.assertEqual(rendered.count('class="column current"'), 8)
+        self.assertEqual(rendered.count('class="bar-action reference"'), 3)
 
     def test_group_effects_exclude_missing_labels(self):
         benches = report.bench_lookup(self.card())
@@ -124,7 +128,8 @@ class CoreReportTests(unittest.TestCase):
         self.assertNotIn("token_change_percent", skill)
         self.assertNotIn("quality_change", skill)
         self.assertEqual(skill["paired"], 2)
-        self.assertIsNone(skill["overview"]["value"])
+        self.assertEqual(skill["overview"]["display"], "33.33%")
+        self.assertEqual(skill["reference_scores"]["skillcraft.baseline_pass"]["value"], 50)
         self.assertNotIn("skillcraft.pairs", report.analysis_evidence(self.card()))
         self.assertEqual(skill["pairs"]["gained"], [("b", "s2")])
         self.assertEqual(skill["pairs"]["lost"], [("a", "s1")])
@@ -279,6 +284,41 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(rgb["overview"]["display"], "100%")
         self.assertEqual(rgb["counts"][1]["graded_count"], 485)
 
+    def test_reference_uses_each_metrics_own_denominator(self):
+        self.write("knowledge-zh-final", {
+            "controlled_runs": 800, "controlled_graded": 799,
+            "rgb": {"noise": {"passed": 250, "total": 299}, "reject": {"passed": 300, "total": 300},
+                    "integrate": {"passed": 85, "total": 100}, "fact_detection": {"passed": 75, "total": 100}},
+            "controlled_failures": [{"id": "x", "mode": "noise", "shard": "shard-1", "error": "rate_limited"}]})
+        self.write("memory-final", {
+            "questions": 5, "graded_questions": 4, "expected_questions": 5, "execution_errors": 1,
+            "by_category": {"single-hop": {"count": 3, "official_score": .5},
+                            "adversarial": {"count": 1, "official_score": 0}}})
+        card = self.card()
+        for render in (report.render_html, report.render_markdown):
+            text = render(card)
+            for expected in ("83.61%（参考 299/300）", "799 / 800", "0.375（参考 4/5）"):
+                self.assertIn(expected, text)
+
+    def test_partial_verdict_rates_keep_wrong_answers_and_exclude_execution_errors(self):
+        data = self.read("go-benchmarks-report")
+        data["benchmarks"]["toolsearch"]["modes"]["keyword"].update(execution_errors=1, score=None)
+        data["case_outcomes"]["toolsearch.mode_keyword"][0][2] = None
+        data["case_outcomes"]["toolsearch.mode_dispatch"][0][2] = False
+        data["case_outcomes"]["anthropic_skills.agent_suite"].append(["failed", "doc", None])
+        data["benchmarks"]["anthropic_skills"]["agent_execution"] = "error"
+        self.write("go-benchmarks-report", data)
+        self.write("gaia", {"total": 3, "graded_cases": 2, "passed": 1, "accuracy": 100/3,
+                            "execution_errors": 1, "timed_out": 1,
+                            "case_outcomes": {"gaia.accuracy": [
+                                ["ok", "1", True], ["timeout", "1", False], ["error", "1", None]]}})
+        card = self.card()
+        benches = report.bench_lookup(card)
+        for bid, expected in (("toolsearch", "66.67%（参考 3/4）"), ("anthropic_skills", "0%（参考 1/2）"),
+                              ("gaia", "50.00%（参考 2/3）")):
+            self.assertEqual(report.annotated_score(benches[bid]["overview"]), expected)
+            self.assertNotIn(benches[bid]["primary_metric"], report.metric_lookup(card))
+
     def test_aggregation_requires_all_126_matching_skillcraft_pairs(self):
         original = self.full_skillcraft()
         good = self.card()
@@ -296,12 +336,43 @@ class CoreReportTests(unittest.TestCase):
                 card = self.card(good)
                 sk = report.bench_lookup(card)["skillcraft"]
                 self.assertEqual(sk["coverage_counts"]["planned"], 252)
-                self.assertIsNone(sk["overview"]["value"])
+                self.assertAlmostEqual(sk["overview"]["value"], 100 / n)
+                self.assertEqual((sk["overview"]["graded"], sk["overview"]["planned"]), (n, 126))
                 self.assertIsNone(sk["overview"]["previous"])
                 self.assertNotIn("skillcraft.evolution_pass", report.metric_lookup(card))
                 self.assertNotIn("skillcraft.pairs", report.analysis_evidence(card))
 
-    def test_activation_errors_suppress_scores_and_lead_actions(self):
+    def test_activation_reference_excludes_throttling_and_never_becomes_a_baseline(self):
+        old = self.card()
+        data = self.read("go-benchmarks-report")
+        data["benchmarks"]["activationbench"].update(tasks=90, execution_errors=141, rate_limited=141,
+                                                     static_pass_rate=35/90, dynamic_pass_rate=4/90)
+        for arm, n in (("static", 35), ("dynamic", 4)):
+            data["case_outcomes"]["activationbench." + arm] = [
+                [str(i), "1", True if i < n else None] for i in range(90)]
+        self.write("go-benchmarks-report", data)
+        card = self.card(old)
+        ab = report.bench_lookup(card)["activationbench"]
+        self.assertEqual(ab["paired"], 4)
+        self.assertEqual(ab["overview"]["value"], 100)
+        self.assertIsNone(ab["overview"]["previous"])
+        self.assertIsNone(ab["overview"]["delta"])
+        self.assertNotIn("activationbench.dynamic", report.metric_lookup(card))
+        self.assertNotIn("activationbench.compare", report.analysis_evidence(card))
+        self.assertNotIn("100%", report.analysis_evidence(card)["activationbench"])
+        for render in (report.render_html, report.render_markdown):
+            text = render(card)
+            for value in ("100%（参考 4/90）", "100% · 35 / 35", "39 / 180", "HTTP 429 限流 141 次"):
+                self.assertIn(value, text)
+        data["benchmarks"]["activationbench"].update(execution_errors=0, rate_limited=0,
+                                                     static_pass_rate=1, dynamic_pass_rate=1)
+        for arm in ("static", "dynamic"):
+            for row in data["case_outcomes"]["activationbench." + arm]:
+                row[2] = True
+        self.write("go-benchmarks-report", data)
+        self.assertIsNone(report.bench_lookup(self.card(card))["activationbench"]["overview"]["previous"])
+
+    def test_activation_without_any_verdict_has_no_score_and_leads_actions(self):
         old = self.card()
         data = self.read("go-benchmarks-report")
         # The provider may still publish numeric rates even when requests failed.
@@ -368,7 +439,8 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(benches["tau-retail"]["execution_errors"], 0)
         self.assertEqual(benches["summary-lme"]["scoring_status"], "execution_error")
         self.assertEqual(report.analysis_input(card)["rejudge_sources"], [])
-        self.assertIsNone(benches["memory-locomo"]["overview"]["value"])
+        self.assertEqual(benches["memory-locomo"]["overview"]["display"], "0.000")
+        self.assertTrue(benches["memory-locomo"]["overview"]["is_reference"])
         self.assertEqual(benches["memory-locomo"]["missing_judgments"], 0)
         self.assertEqual(benches["memory-locomo"]["empty_answers"], 1)
         self.assertIn("记忆提取失败 19 次", report.render_markdown(card))
