@@ -895,6 +895,11 @@ CORE = {
 SCORING = {"complete": "评分完整", "execution_error": "执行异常", "blocked": "待补评", "missing": "缺少结果"}
 MODE_NAMES = {"none": "全量挂载", "keyword": "关键词", "embedding": "向量", "dispatch": "统一调用"}
 LME_NAMES = {"long_context": "完整历史", "summary": "普通摘要", "summary_ondemand": "摘要加回查"}
+# Use the same mode as the primary metric for historical cost comparisons.
+CORE_TOKENS = {"activationbench": ("dynamic_tokens", "动态激活总 Token"),
+               "skillcraft": ("evolution_tokens", "进化组全链路 Token"),
+               "summary-lme": ("tokens_summary", "普通摘要末次调用平均 Token"),
+               "gaia": ("avg_tokens", "每题平均 Token")}
 RGB_PLAN = (("noise", "噪声鲁棒性", 300), ("reject", "拒答能力", 300),
             ("integrate", "信息整合", 100), ("fact_detection", "错误事实识别", 100))
 
@@ -1093,6 +1098,10 @@ def core_overview(card):
                          "is_reference": reference,
                          "previous": previous, "delta": m.get("delta") if previous is not None else None,
                          "display": chart_value(m) if score is not None else "—"}
+        if previous is not None and b["id"] in CORE_TOKENS:
+            usage = metrics.get(b["id"] + "." + CORE_TOKENS[b["id"]][0], {})
+            if usage.get("delta") and usage.get("prev"):
+                b["overview"]["token_change"] = rate_change(usage["value"], usage["prev"])
         if reference:
             # The bar represents one group, while the coverage column covers the whole benchmark.
             graded, planned = m["n"], b["coverage_counts"]["planned"]
@@ -1125,31 +1134,10 @@ def core_overview(card):
             sk["token_change_percent"] = rate_change(usage["evolution"]["total"], usage["baseline"]["total"])
 
 
-def priority_issues(benches):
-    # Only actionable problems belong in P0. Missing archives are not judge failures.
-    return sorted((b for b in benches.values() if b["scoring_status"] in ("execution_error", "blocked")),
-                  key=lambda b: (b["scoring_status"] != "execution_error",
-                                 -b["execution_errors"] - b.get("extraction_errors", 0), -b["missing_judgments"]))
-
-
-def issue_action(b):
-    if b["scoring_status"] == "execution_error":
-        if b.get("extraction_errors"):
-            return "核对 LoCoMo 记忆提取日志，重新构建受影响的会话记忆后再测。"
-        return "先排查 %s 的执行错误，再补跑受影响的用例。" % b["label"]
-    if b["id"] == "summary-lme" and b.get("answers") == b["coverage_counts"]["planned"]:
-        return "用原回答补判 LongMemEval 缺失的判定。"
-    if b["id"] == "skillcraft":
-        return "核对 SkillCraft 评分器日志，补齐缺失的验收。"
-    return "核对 %s 的评分日志，补齐缺失的判定。" % b["label"]
-
-
 def core_conclusions(card):
     benches = bench_lookup(card)
     metrics = metric_lookup(card)
     counts = {k: sum(b["scoring_status"] == k for b in benches.values()) for k in SCORING}
-    priority = priority_issues(benches)
-    baseline = card.get("baseline") or {}
     previous = card.get("previous_run")
     comparable = [metrics[b["primary_metric"]] for b in benches.values() if b["overview"]["delta"] is not None]
 
@@ -1159,44 +1147,50 @@ def core_conclusions(card):
     comparable.sort(key=points)
     down = [m for m in comparable if points(m) < 0]
     up = [m for m in reversed(comparable) if points(m) > 0]
-    if previous:
-        verdict = "与基线 #%s 相比，%d 项主指标可比。" % (previous.get("build_num") or "—", len(comparable))
+    gains, attention, actions = [], [], []
+    benefits = [m["bench"] + ".history" for m in up]
+    if comparable:
+        verdict = "与基线 #%s 相比，%d 项主指标可比，%d 项提升、%d 项下降、%d 项持平。" % (
+            previous.get("build_num") or "—", len(comparable), len(up), len(down), len(comparable) - len(up) - len(down))
         for group, label in ((down, "下降最多"), (up, "提升最多")):
             if group:
                 m = group[0]
-                change = ("%+.3f" % m["delta"] if m["bench"] == "memory-locomo" else "%+.2f 个百分点" % points(m))
-                verdict += "%s的是 %s，%s → %s（%s）。" % (label, benches[m["bench"]]["label"],
-                                                            chart_value(m, "prev"), chart_value(m), change)
-        if comparable and not down and not up:
-            verdict += "可比项成绩均与基线持平。"
-        if not comparable:
-            verdict += "评分覆盖、题集或指标口径不一致，暂不判断版本变化。"
-    else:
-        if baseline.get("requested_build") or baseline.get("candidate_build"):
-            verdict = baseline_text(baseline)
-        elif str(card["run"].get("build_num")) == "1":
-            verdict = "首次评测，没有可比的历史基线。"
-        else:
-            verdict = "没有可比的历史基线，本次只展示实测结果。"
-            if baseline.get("reason"):
-                verdict += baseline["reason"]
-    if priority:
-        top = priority[0]
-        verdict = "%s %s。" % (top["label"], top["scoring_reason"]) + verdict
-    elif counts["missing"]:
-        verdict = "有 %d 项未取得完整结果。" % counts["missing"] + verdict
-    gains, attention, actions = [], [], []
-    for b in priority[:2]:
-        attention.append("%s %s。" % (b["label"], b["scoring_reason"]))
-        actions.append(issue_action(b))
+                verdict += "%s的是 %s，%s → %s（%s）。" % (
+                    label, benches[m["bench"]]["label"], chart_value(m, "prev"), chart_value(m), metric_change(m))
+        if down:
+            actions.append("对照基线复查 %s 的失分用例。" % benches[down[0]["bench"]]["label"])
+        for m in comparable:
+            bid = m["bench"]
+            change = benches[bid]["overview"].get("token_change")
+            if change is None:
+                continue
+            if not m["delta"] and change < 0:
+                benefits.append(bid + ".history")
+            group = gains if change < 0 and m["delta"] >= 0 else attention
+            group.append("%s 的%s较基线%s %.2f%%。" % (
+                benches[bid]["label"], CORE_TOKENS[bid][1], "减少" if change < 0 else "增加", abs(change)))
+
+    contrasts = []
+
+    def contrast(key, text, improved):
+        contrasts.append(text)
+        if improved:
+            benefits.append(key)
+        if comparable or len(contrasts) > 1:
+            (gains if improved else attention).append(text)
+
     ab = benches["activationbench"]
     cost = ab.get("token_change_percent")
     if cost is not None and ab.get("pass_change_pp") is not None:
         quality = ab["pass_change_pp"]
-        text = "动态激活比静态挂载%s，任务通过率 %s。" % (
-            ("%s %.2f%% 的 Token" % ("少用" if cost < 0 else "多用", abs(cost))) if cost else "Token 用量相同",
-            "%s → %s" % tuple(percent(metrics["activationbench." + k]["value"]) for k in ("static", "dynamic")))
-        (gains if quality >= 0 and cost <= 0 and (quality or cost) else attention).append(text)
+        a, z = (percent(metrics["activationbench." + k]["value"]) for k in ("static", "dynamic"))
+        usage = ("动态激活比静态挂载%s %.2f%% 的 Token" % ("少用" if cost < 0 else "多用", abs(cost))
+                 if cost else "动态激活与静态挂载的 Token 用量相同")
+        result = "两组任务通过率均为 %s" % a if not quality else "任务通过率从 %s 变为 %s" % (a, z)
+        improved = (quality > 0 and cost <= 0) or (quality == 0 and cost < 0)
+        contrast("activationbench.compare", usage + "，" + result + "。", improved)
+        if quality < 0:
+            actions.append("复查静态挂载通过、动态激活未通过的任务，核对工具选择和激活记录。")
     sk = benches["skillcraft"]
     cost = sk.get("token_change_percent")
     if cost is not None:
@@ -1205,24 +1199,35 @@ def core_conclusions(card):
         text = "技能进化%s，%s。" % (
             ("%s %.2f%% 的 Token" % ("少用" if cost < 0 else "多用", abs(cost))) if cost else "Token 用量持平",
             "两组均通过 %d/%d 题" % (a, total) if a == z else "通过数 %d/%d → %d/%d" % (a, total, z, total))
-        (gains if z > a and sk["scoring_status"] == "complete" else attention).append(text)
+        contrast("skillcraft.compare", text, z > a or (z == a and cost < 0))
+        if sk["pairs"]["lost"]:
+            actions.append("对照 SkillCraft 新增失败任务的技能调用和验收记录。")
     grouped = benches["anthropic_skills"]["groups"].get("composed")
     if (benches["anthropic_skills"]["scoring_status"] == "complete" and grouped
             and grouped["graded"] and grouped["passed"] < grouped["graded"]):
         attention.append("Anthropic Skills 组合题通过 %d/%d。" % (grouped["passed"], grouped["graded"]))
+        actions.append("复查未通过的组合题，对照技能调用记录和最终产物。")
     lme = benches["summary-lme"]
     if lme["scoring_status"] == "complete":
         scores = [metrics["summary-lme.accuracy_" + mode]["value"] for mode in LME_MODE]
+        text = "LongMemEval 完整历史准确率 %s，普通摘要 %s，摘要加回查 %s。" % tuple(map(percent, scores))
+        contrast("summary-lme.modes", text, scores[2] > scores[1])
         if scores[1] < scores[0]:
-            attention.append("普通摘要 %s，摘要加回查 %s。" % (percent(scores[1]), percent(scores[2])))
-    if not actions and counts["missing"]:
-        actions.append("核对缺少结果的任务是否完成以及最终制品是否归档。")
-    if not actions and down:
-        actions.append("复查 %s 的下降用例。" % benches[down[0]["bench"]]["label"])
-    findings = [("功能收益", "".join(gains) or "本次没有可确认的同组收益。"),
-                ("重点关注", "".join(attention) or "查看各项明细中的未通过用例和执行异常。"),
-                ("优先处理", "".join(actions[:2]) or "保留本次评分卡，供后续相同口径的版本比较。")]
-    return {"verdict": verdict, "counts": counts, "comparable": len(comparable),
+            actions.append("对照完整历史和普通摘要的答题记录，检查失分题所需事实是否保留在摘要中。")
+    if not comparable:
+        observed = ["%s %s %s" % (b["label"], b["overview"]["label"], b["overview"]["display"])
+                    for b in benches.values() if b["scoring_status"] == "complete"]
+        if contrasts:
+            verdict = "本次对照中，" + contrasts[0]
+        elif observed:
+            verdict = "本次实测，" + "，".join(observed[:2]) + "。"
+        else:
+            verdict = "本次暂无完整评测可用于判断框架表现。"
+        if previous and observed:
+            verdict += "本次与基线没有可比的主指标。"
+    findings = [("功能收益", "".join(gains[:2])), ("重点关注", "".join(attention[:2])),
+                ("优先处理", "".join(actions[:2]))]
+    return {"verdict": verdict, "counts": counts, "comparable": len(comparable), "benefit_sources": benefits,
             "lines": [line for _, line in findings], "findings": findings,
             "regressions": [m["id"] for m in down if -points(m) >= card["threshold"]],
             "improvements": [m["id"] for m in up if points(m) >= card["threshold"]],
@@ -1241,24 +1246,25 @@ def analysis_evidence(card):
     facts = {}
     benches, metrics = bench_lookup(card), metric_lookup(card)
     for bid, b in benches.items():
-        # The table shows missing artifacts. They carry no result for the model to interpret.
-        if not b["counts"]:
+        # Partial scores and infrastructure diagnostics belong in the detail rows.
+        if b["scoring_status"] != "complete":
             continue
         view, n = b["overview"], b["coverage_counts"]
-        score = "，%s %s" % (view["label"], view["display"]) if b["scoring_status"] == "complete" else ""
-        facts[bid] = "%s · %s%s，有效评分 %s" % (
-            b["label"], SCORING[b["scoring_status"]], score, fraction(n["graded"], n["planned"]))
-        if b["scoring_reason"]:
-            facts[bid] += "，" + b["scoring_reason"]
-        if bid == "activationbench" and b["scoring_status"] != "complete":
-            facts[bid] += "，静态有判定 %d 次，动态有判定 %d 次，同题配对覆盖 %s 对，无法比较两组表现" % (
-                b["groups"]["static"]["graded"], b["groups"]["dynamic"]["graded"],
-                fraction(b["paired"], b["counts"][0]["expected_count"]))
-        if bid == "skillcraft" and b["scoring_status"] != "complete":
-            facts[bid] += "，双侧验收齐全 %s 对" % fraction(b["paired"], 126)
+        facts[bid] = "%s · %s %s，有效评分 %s" % (
+            b["label"], view["label"], view["display"], fraction(n["graded"], n["planned"]))
         if view["previous"] is not None:
-            facts[bid + ".history"] = "%s · 同口径历史基线 %s → 本次 %s" % (
-                b["label"], chart_value(metrics[b["primary_metric"]], "prev"), view["display"])
+            m = metrics[b["primary_metric"]]
+            history = "%s · %s，历史基线 %s → 本次 %s（%s）" % (
+                b["label"], view["label"], chart_value(m, "prev"), view["display"], metric_change(m))
+            if "token_change" in view:
+                history += "，%s %+.2f%%" % (CORE_TOKENS[bid][1], view["token_change"])
+            groups = [card["case_comparison"]["groups"][k] for k in case_series_for_score(m["id"])
+                      if k in card["case_comparison"]["groups"]]
+            if groups:
+                history += "，配对 %d 次，新增通过 %d 次，新增失败 %d 次" % (
+                    sum(g["matched"] for g in groups), sum(len(g["new_pass"]) for g in groups),
+                    sum(len(g["new_fail"]) for g in groups))
+            facts[bid + ".history"] = history
 
     modes = []
     for key, label in MODE_NAMES.items():
@@ -1299,12 +1305,6 @@ def analysis_evidence(card):
                       for r in skills.get("case_failures", []))
         if missing:
             facts["anthropic_skills.missing"] = "%d 道组合题缺少预期技能的执行记录" % missing
-    rgb = benches["knowledge-zh"]
-    shards = bad_shards(rgb)
-    if shards:
-        n = rgb["coverage_counts"]
-        facts["knowledge-zh.shards"] = "RGB 中文 · %d 个异常分片，受控判定 %s" % (
-            len(shards), fraction(n["graded"], n["planned"]))
     memory = benches["memory-locomo"]
     if memory["scoring_status"] == "complete" and memory.get("empty_answers") is not None:
         facts["memory-locomo.answers"] = "LoCoMo 空答 %s 题，按零分计入" % number(memory["empty_answers"])
@@ -1317,12 +1317,8 @@ def analysis_evidence(card):
         facts["memory-locomo.types"] = "LoCoMo F1 · " + "，".join(scores)
     lme = benches["summary-lme"]
     if lme["scoring_status"] == "complete":
-        facts["summary-lme.modes"] = "LongMemEval · " + "，".join(
+        facts["summary-lme.modes"] = "LongMemEval 准确率 · " + "，".join(
             label + " " + chart_value(metrics["summary-lme.accuracy_" + k]) for k, label in LME_NAMES.items())
-    elif lme["counts"]:
-        empty = sum(g.get("empty", 0) for g in lme["missing_by_mode"].values())
-        facts["summary-lme.judging"] = "LongMemEval · %s 份有文本的回答，裁判空答 %d 次，三组均有效 %s 题" % (
-            number(lme.get("answers")), empty, fraction(lme.get("paired"), lme["counts"][0]["expected_count"]))
     sk = benches["skillcraft"]
     if sk.get("token_change_percent") is not None:
         plan = sk["counts"][0]["expected_count"]
@@ -1341,26 +1337,22 @@ def analysis_evidence(card):
                 if code in issues:
                     facts["skillcraft." + key + "." + code] = "%s有 %d/%d 道%s" % (
                         label, issues.count(code), len(changes), name)
-    if benches["tau-retail"].get("judge_errors"):
-        facts["tau-retail.judging"] = "τ² Retail 裁判异常 %d 次，缺少有效奖励判定" % benches["tau-retail"]["judge_errors"]
-    if benches["gaia"].get("timed_out"):
+    if benches["gaia"]["scoring_status"] == "complete" and benches["gaia"].get("timed_out"):
         facts["gaia.issues"] = "GAIA 超时并计错 %d 次" % benches["gaia"]["timed_out"]
     return facts
 
 
-ANALYSIS_PROMPT = """为工程团队写中文评测摘要，只陈述所引用证据能直接核对的本批结果。
-仅输出一个 JSON 对象，含以下三个数组。每个数组最多 3 条，证据不足时留空数组。
-benefits 仅引用 benefit_sources 中的同组对照，分别写任务通过情况和 Token 用量变化。
-concerns 和 actions 优先说明执行异常，再写缺判，最后分析评分完整的项目。
-若 execution_sources 非空，concerns 和 actions 的第一条都要引用 execution_sources 的首个证据 ID，
-说明该项的执行问题和影响，首条行动为 P0。正文不写字段名和内部排序规则。
-执行异常或缺判时只描述原因和评分覆盖，不评论通过、答错、得分变化或收益。
-execution_sources 中的请求执行失败，须排查后补跑受影响的任务。不能写成缺判、补判或重判。
-记忆提取失败时应重建受影响会话的记忆，再跑问答。只有已执行但裁判未返回结果才属于缺判。
-配对覆盖只说明两侧是否都有判定。无配对时只写“两组无法比较”，不推断任何一侧全都缺判。
-缺少最终结果不能推断执行失败、模型答错或需要补判。记忆提取失败次数不能换算为答错题数。
-actions 最多 3 条。P0 仅处理 blocked 中的项目，按给定顺序优先排查执行错误，再补判。
-如有剩余名额，最多写一条 P1，指出值得复查的样本和对照记录。建议仅写在 actions 中。
+ANALYSIS_PROMPT = """为框架工程团队写中文评测摘要。聚焦任务质量、工具与技能调用、信息保留和 Token 用量的变化。
+仅输出一个 JSON 对象，含以下三个数组，每个最多两条。没有对应证据时留空数组。
+benefits 写同口径历史提升，再写同一次评测可确认的功能收益，仅引用 benefit_sources 中的证据。
+concerns 先写相对历史基线的下降，再写同次对照中的质量和用量取舍、失分较集中的具体用例组。
+actions 只建议复查上述表现对应的样本、工具调用、产物或对照记录。P0 只用于 regression_sources 中的历史回退，其余用 P1。
+有历史对比时优先引用 .history，指出主指标和逐题得失。持平时不编造变化。
+没有历史对比时只描述本批对照或当前表现，不推断版本进退。静态与动态、基线组与进化组、摘要的不同模式均属同次对照。
+比较动态激活或技能进化时，同时说明通过情况和 Token 用量。LongMemEval 各模式只使用“准确率”，不称通过率。
+基础设施、限流、补跑、缺判、评分覆盖已有独立明细，不写入结论和行动。不把观察到的差异归因于未核实的框架改动。
+每条围绕一个结论。benefits 和 concerns 不重复引用同一个对照。建议仅写在 actions 中，每条行动限一套评测。
+正文直接比较谁高、谁低或持平，避免“接近”“偏低”等缺少参照的表述。不同分组的通过率差异不能说明失败原因。
 
 标题点明对象和结果，正文用一句话补充对照或分项事实。中英文之间留空格，避免分号和冒号。
 用“通过率提高”“本批组合题均未通过”等可核对的表述，按实际证据选词。
@@ -1368,29 +1360,19 @@ Anthropic Skills 各组题量不同，只比较通过率。分开描述产物验
 命令未匹配不能推断任务失败或技能未使用。只建议核对已有的记录，不推测并发、重试等配置。
 通过率不写成满分。Token 只表示用量，不推算价格、费用或净收益。避免“变贵”“全军覆没”“显著”“大幅”等词。
 不推断未验证的原因，不把小样本推广为整体能力。缺少执行记录不等于未执行，缺判不等于答错。
-提到空答时写清是裁判还是被测模型。只有 rejudge_sources 支持使用已有回答重判。
-同批基线组仅作组间对照。只有引用 .history 证据才能谈版本变化。
+提到模型空答时注明已按零分计入。只有引用 .history 证据才能谈历史变化。
 
 benefits 和 concerns 元素为 {"title":"短标题","analysis":"观察","evidence":["证据ID"]}。
 actions 元素为 {"priority":"P0或P1","title":"要做的事","analysis":"具体步骤","evidence":["证据ID"]}。
-每条逐字引用 1 至 3 个 evidence 的键，优先选最具体的证据。统计数字由页面自动展示，标题和正文不写数字、
-百分比、编号或 Markdown。标题不超过十八字，正文不超过六十字。输出前检查 actions 中 P0 和 P1 合计不超过 3 条。"""
+每条逐字引用 1 至 3 个 evidence 的键，优先选最具体的证据。标题不超过十八字，正文不超过六十字。
+页面自动附上引证数据，title 和 analysis 只写定性观察，不复述题数、比率或编号，不写 Markdown。
+输出前逐条检查 title 和 analysis，不能出现阿拉伯数字或百分号。例如写“组合题通过率低于文档读取”，不写通过了几道。"""
 
 
 def analysis_input(card):
     facts = analysis_evidence(card)
-    benches = bench_lookup(card)
-    controls = [key for key in ("activationbench.compare", "skillcraft.compare", "summary-lme.modes")
-                if key in facts and benches[key.split(".")[0]]["scoring_status"] == "complete"]
-    priority = priority_issues(benches)
-    blocked = [b["id"] for b in priority]
-    execution = [b["id"] for b in priority if b["scoring_status"] == "execution_error"]
-    lme = benches["summary-lme"]
-    rejudge = []
-    if lme["scoring_status"] == "blocked" and lme.get("answers") and lme["answers"] == lme["coverage_counts"]["planned"]:
-        rejudge.append("summary-lme.judging")
-    return {"evidence": facts, "benefit_sources": controls, "blocked": blocked,
-            "execution_sources": execution, "rejudge_sources": rejudge}
+    regressions = [mid.split(".")[0] + ".history" for mid in card["conclusions"]["regressions"]]
+    return {"evidence": facts, "benefit_sources": card["conclusions"]["benefit_sources"], "regression_sources": regressions}
 
 
 def request_analysis(model, data):
@@ -1420,7 +1402,7 @@ def validate_analysis(items, data):
     if not isinstance(items, dict) or set(items) != set(ANALYSIS_SECTIONS) or not any(items.values()):
         raise ValueError("invalid analysis sections")
     for section, rows in items.items():
-        if not isinstance(rows, list) or len(rows) > 3:
+        if not isinstance(rows, list) or len(rows) > 2:
             raise ValueError("invalid section length")
         for row in rows:
             fields = {"title", "analysis", "evidence"}
@@ -1437,38 +1419,37 @@ def validate_analysis(items, data):
             text = row["title"] + row["analysis"]
             if len(text) > 140 or re.search(r"[\d%％<>\[\]\n]", text.replace("F1", "")):
                 raise ValueError("numbers and markup belong to the renderer")
-            if "版本" in text and not any(k.endswith(".history") for k in refs):
+            if re.search("版本|历史基线|历史对比|上次|上轮|上期", text) and not any(k.endswith(".history") for k in refs):
                 raise ValueError("missing historical comparison")
-            if re.search("重判|重新判|已有回答|已有文本", text) and not set(refs) & set(data["rejudge_sources"]):
-                raise ValueError("no evidence for rejudging")
+            if re.search("限流|基础设施|网关|补跑|补判|重判|缺判|执行异常", text):
+                raise ValueError("infrastructure diagnostics belong in details")
             if section == "benefits" and not set(refs) <= set(data["benefit_sources"]):
                 raise ValueError("missing controlled comparison")
-            targets = {k.split(".")[0] for k in refs}
-            if targets.intersection(data["blocked"]) and re.search("通过|正确率|准确率|得分下降|退化", text):
-                raise ValueError("incomplete coverage is not a task outcome")
-            if targets.intersection(data["execution_sources"]) and re.search("缺判|补判|重判", text):
-                raise ValueError("execution failure requires another run")
             if "anthropic_skills.groups" in refs and "通过数" in text:
                 raise ValueError("unequal group sizes")
-            if re.search(r"blocked|execution_sources|benefit_sources|rejudge_sources", text):
+            if re.search(r"regression_sources|benefit_sources", text):
                 raise ValueError("analysis contains internal field names")
             if section == "actions":
-                if len(targets) != 1 or row["priority"] not in ("P0", "P1"):
+                if len({k.split(".")[0] for k in refs}) != 1 or row["priority"] not in ("P0", "P1"):
                     raise ValueError("invalid action")
-                if row["priority"] == "P0" and not targets <= set(data["blocked"]):
-                    raise ValueError("action has no blocked result")
-    if data["execution_sources"]:
-        first = data["execution_sources"][0]
-        if (any(not items[k] or first not in items[k][0]["evidence"] for k in ("concerns", "actions"))
-                or items["actions"][0]["priority"] != "P0"):
-            raise ValueError("missing priority execution issue")
+                if row["priority"] == "P0" and not set(refs).intersection(data["regression_sources"]):
+                    raise ValueError("action has no historical regression")
+
+
+def insight_sources(row, items):
+    if "priority" not in row:
+        return row["evidence"]
+    cited = {key for item in items["benefits"] + items["concerns"] for key in item["evidence"]}
+    return [key for key in row["evidence"] if key not in cited]
 
 
 def add_analysis(card):
     c = card["conclusions"]
     try:
-        model = card["run"]["model"]
         data = analysis_input(card)
+        if not data["evidence"]:
+            return
+        model = card["run"]["model"]
         items, usage = request_analysis(model, data)
         validate_analysis(items, data)
     except (OSError, HTTPException, ValueError, TypeError, KeyError, IndexError) as err:
@@ -1481,9 +1462,9 @@ def add_analysis(card):
         lines = []
         for row in items[key]:
             prefix = row["priority"] + " " if "priority" in row else ""
-            facts = " · ".join(data["evidence"][ref] for ref in row["evidence"])
-            lines.append("%s%s。%s（%s）" % (prefix, row["title"], row["analysis"], facts))
-        findings.append((label, "\n".join(lines) or "暂无充分证据。"))
+            facts = " · ".join(data["evidence"][ref] for ref in insight_sources(row, items))
+            lines.append("%s%s。%s" % (prefix, row["title"], row["analysis"]) + ("（%s）" % facts if facts else ""))
+        findings.append((label, "\n".join(lines)))
     c.update(findings=findings, lines=[text for _, text in findings])
 
 
@@ -2785,13 +2766,14 @@ main .analysis{gap:0}
 main .analysis>div{border-top:1px solid var(--edge);padding:10px 0;gap:14px}
 main .analysis>div:last-child{padding-bottom:0}
 main .analysis dt{align-self:start}
-main .analysis>div:first-child dt{color:var(--positive);background:var(--mint)}
+main .findings .benefit dt{color:var(--positive);background:var(--mint)}
 main .insight+.insight{margin-top:9px}
 main .insight strong{font-size:13.5px;margin-right:10px}
 main .priority{display:inline-block;font-size:11px;font-weight:650;padding:0 5px;border-radius:4px;margin-right:6px}
 main .priority.P0{background:var(--rose);color:var(--danger)}
 main .priority.P1{background:var(--gold);color:var(--caution)}
 main .sources{display:flex;flex-wrap:wrap;gap:2px 16px;margin-top:2px}
+main span.sources{display:inline-flex;margin:0 0 0 8px}
 main .sources a,main .return{color:var(--brand);text-decoration:none;font-size:12.5px}
 main .sources a{color:var(--soft)}
 main .sources a:after{content:" ↘";color:var(--brand);font-size:12px}
@@ -3103,14 +3085,19 @@ def analysis_label(c):
     return ""
 
 
-def render_insight(row, facts):
+def render_insight(row, ai):
     p = ['<div class="insight"><strong>']
     if "priority" in row:
         p.append('<span class="priority %s">%s</span>' % (row["priority"], row["priority"]))
-    p.append('%s</strong>%s<div class="sources">' % (esc(row["title"]), esc(row["analysis"])))
-    for ref in row["evidence"]:
+    p.append('%s</strong>%s' % (esc(row["title"]), esc(row["analysis"])))
+    sources = insight_sources(row, ai["items"])
+    if not sources:
+        bid = row["evidence"][0].split(".")[0]
+        return "".join(p) + '<span class="sources"><a href="#row-%s">查看明细</a></span></div>' % esc(bid)
+    p.append('<div class="sources">')
+    for ref in sources:
         text = re.sub(r"(?<!\w)[+-]?\d[\d,]*(?:\.\d+)?(?:%| */ *\d[\d,]*)?",
-                      r'<span class="stat">\g<0></span>', esc(facts[ref]))
+                      r'<span class="stat">\g<0></span>', esc(ai["evidence"][ref]))
         p.append('<a href="#row-%s" title="展开评测明细">%s</a>' % (esc(ref.split(".")[0]), text))
     return "".join(p) + '</div></div>'
 
@@ -3133,18 +3120,19 @@ def render_core_html(card):
     badge = '<span class="chip">%s</span>' % esc(source) if source else ""
     p.append('</div></header><div class="body"><section class="panel brief" id="conclusions" aria-label="报告结论">'
              '<div class="headrow"><h3>报告结论%s</h3><div class="statusrow">' % badge)
-    colors = {"complete": "good", "execution_error": "bad"}
-    for key, text in zip((k for k in SCORING if c["counts"][k]), core_status(c["counts"])):
-        p.append('<span class="t-%s">%s</span>' % (colors.get(key, "warn"), text))
+    for text in core_status(c["counts"]):
+        p.append('<span>%s</span>' % text)
     ai = c.get("analysis")
     if ai:
         p.append('<a class="jump" href="#chart">看柱状图 ↓</a>')
     p.append('</div></div><p class="tagline">%s</p><dl class="findings%s">' % (esc(c["verdict"]), " analysis" if ai else ""))
-    for key, css, (label, text) in zip(ANALYSIS_SECTIONS, ("", "check", "blocker"), c["findings"]):
+    for key, css, (label, text) in zip(ANALYSIS_SECTIONS, ("benefit", "check", "blocker"), c["findings"]):
+        if not text:
+            continue
         if ai:
-            content = "".join(render_insight(row, ai["evidence"]) for row in ai["items"][key]) or esc(text)
+            content = "".join(render_insight(row, ai) for row in ai["items"][key])
         else:
-            content = re.sub(r"(\d+(?:\.\d+)?%|通过 \d+/\d+|\d+ 个分片|\d+ 次裁判空答)", r"<b>\1</b>", esc(text))
+            content = re.sub(r"(\d+(?:\.\d+)?%|通过 \d+/\d+)", r"<b>\1</b>", esc(text))
         p.append('<div class="%s"><dt>%s</dt><dd>%s</dd></div>' % (css, label, content))
     p.append('</dl></section>')
     p.append(core_chart(card, summaries))
@@ -3157,8 +3145,10 @@ def render_core_html(card):
     for dim in card["dimensions"]:
         for row in dim["benchmarks"]:
             p.append(core_row(card, benches[row["id"]], dim["label"], row, summaries[row["id"]]))
-    p.append('</section><footer><span>评分完整仅表示全部取得判定，答错和计为失败的超时也在分母内。</span>'
-             '<span>%s</span></footer></div></main>' % esc(report_time(run)))
+    p.append('</section><footer><span>评分完整仅表示全部取得判定，答错和计为失败的超时也在分母内。</span>')
+    if (card.get("baseline") or {}).get("reason"):
+        p.append('<span>%s</span>' % esc(baseline_text(card["baseline"])))
+    p.append('<span>%s</span></footer></div></main>' % esc(report_time(run)))
     return "".join(p) + CORE_SCRIPT + "</body></html>"
 
 
@@ -3167,12 +3157,13 @@ def render_core_markdown(card):
     metrics = metric_lookup(card)
     lines = ["# trpc-agent-go 评测报告 #%s %s" % (esc(run.get("build_num") or "—"), esc(run.get("source"))), "",
              " · ".join(esc(v) for v in core_header(run, card["previous_run"])), "", "## 报告结论", "",
-             " · ".join(core_status(c["counts"])), "", esc(c["verdict"]), ""]
+             esc(c["verdict"]), "", " · ".join(core_status(c["counts"])), ""]
     source = analysis_label(c)
     if source:
         lines.extend([esc(source), ""])
     for k, v in c["findings"]:
-        lines.append("- **%s**　%s" % (k, esc(v).replace("\n", "\n  - ")))
+        if v:
+            lines.append("- **%s**　%s" % (k, esc(v).replace("\n", "\n  - ")))
 
     def table(headings, rows):
         lines.extend(["", "| " + " | ".join(headings) + " |", "|" + "---|" * len(headings)])
@@ -3214,6 +3205,8 @@ def render_core_markdown(card):
                 lines.extend(["", "### " + title])
                 table(headings, rows)
         lines.append("")
+    if (card.get("baseline") or {}).get("reason"):
+        lines.append(esc(baseline_text(card["baseline"])))
     return "\n".join(lines)
 
 
