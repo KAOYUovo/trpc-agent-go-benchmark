@@ -94,7 +94,7 @@ class CoreReportTests(unittest.TestCase):
     def test_coverage_and_real_zero(self):
         card = self.card()
         benches = report.bench_lookup(card)
-        self.assertEqual(card["conclusions"]["counts"], dict(complete=5, execution_error=2, blocked=2, missing=0, not_run=0))
+        self.assertEqual(card["conclusions"]["counts"], dict(complete=5, execution_error=2, blocked=2, missing=0))
         self.assertEqual(benches["summary-lme"]["coverage_counts"], dict(ran=6, graded=5, planned=6))
         self.assertIsNone(benches["summary-lme"]["overview"]["value"])
         self.assertIsNone(benches["knowledge-zh"]["overview"]["value"])
@@ -340,19 +340,17 @@ class CoreReportTests(unittest.TestCase):
             self.assertIn("HTTP 429", text)
             self.assertNotIn("动态通过率", text)
 
-    def test_interrupted_stage_is_not_a_judging_error(self):
-        card = report.build_scorecard(self.root / "none", None, dict(self.meta, last_started="tau-retail"), 2)
+    def test_missing_result_is_not_a_judging_error(self):
+        self.write("tau-final", {"status": "missing"})
+        card = self.card()
         benches = report.bench_lookup(card)
         self.assertEqual(benches["tau-retail"]["scoring_status"], "missing")
-        self.assertIn("已启动", benches["tau-retail"]["scoring_reason"])
-        self.assertEqual(benches["knowledge-zh"]["scoring_status"], "not_run")
-        self.assertEqual(card["conclusions"]["counts"]["not_run"], 5)
+        self.assertIsNone(benches["tau-retail"]["overview"]["value"])
+        self.assertEqual(benches["gaia"]["scoring_status"], "complete")
         ai = report.analysis_input(card)
-        self.assertEqual(ai["blocked"], [])
+        self.assertNotIn("tau-retail", ai["blocked"])
         self.assertNotIn("tau-retail", ai["evidence"])
-        self.assertNotIn("knowledge-zh", ai["evidence"])
-        self.assertIn("5 项未执行", report.render_html(card))
-        self.assertNotIn("补齐", card["conclusions"]["lines"][-1])
+        self.assertIn("1 项缺少结果", report.render_html(card))
 
     def test_distinguish_judge_failures_from_errors_and_valid_empty_answers(self):
         tau = self.read("tau-final")

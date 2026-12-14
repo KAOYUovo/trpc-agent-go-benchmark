@@ -890,10 +890,7 @@ CORE = {
     "tau-retail": ("pass_hat_1", "τ² Retail", "Pass^1", "次模拟"),
     "gaia": ("accuracy", "GAIA", "准确率", "任务"),
 }
-SCORING = {"complete": "评分完整", "execution_error": "执行异常", "blocked": "待补评",
-           "missing": "缺少结果", "not_run": "未执行"}
-RUN_ORDER = ("toolsearch", "activationbench", "anthropic_skills", "tau-retail", "gaia",
-             "knowledge-zh", "memory-locomo", "summary-lme", "skillcraft")
+SCORING = {"complete": "评分完整", "execution_error": "执行异常", "blocked": "待补评", "missing": "缺少结果"}
 MODE_NAMES = {"none": "全量挂载", "keyword": "关键词", "embedding": "向量", "dispatch": "统一调用"}
 LME_NAMES = {"long_context": "完整历史", "summary": "普通摘要", "summary_ondemand": "摘要加回查"}
 
@@ -907,15 +904,10 @@ def count_total(values):
     return sum(values) if values and None not in values else None
 
 
-def evaluation_status(b, complete, last_started):
-    """A missing artifact alone says nothing about whether the job ran."""
+def evaluation_status(b, complete):
     bid, counts = b["id"], b["coverage_counts"]
     if b["status"] == "missing":
-        if b["issues"] or last_started == bid:
-            return "missing", "已启动，缺少最终结果"
-        if last_started in RUN_ORDER and RUN_ORDER.index(bid) > RUN_ORDER.index(last_started):
-            return "not_run", "流水线未执行到此项"
-        return "missing", "未取得结果，执行状态未知"
+        return "missing", "未取得评测结果"
     if b["status"] == "failed" and not b["counts"]:
         return "missing", "结果格式无效"
 
@@ -964,7 +956,7 @@ def evaluation_status(b, complete, last_started):
     return "complete", ""
 
 
-def prepare_core(c, benches, last_started):
+def prepare_core(c, benches):
     metrics = {m["id"]: m for m in c.metrics}
     cases = {key: index_case_rows(rows) for key, rows in c.case_outcomes.items()}
     for bid, b in benches.items():
@@ -1011,7 +1003,7 @@ def prepare_core(c, benches, last_started):
             trials = cases.get("tau-retail.pass_hat_1", {})
             b["successful_simulations"] = verdict_counts(trials)["passed"] if trials else None
             b["invalid_tasks"] = sorted({cid for (cid, _), result in trials.items() if result is None})
-        b["scoring_status"], b["scoring_reason"] = evaluation_status(b, complete, last_started)
+        b["scoring_status"], b["scoring_reason"] = evaluation_status(b, complete)
     # Keep the cases and diagnostics, but never export a partial score or compare it later.
     c.metrics = [m for m in c.metrics if benches[m["bench"]]["scoring_status"] == "complete"]
     for m in c.metrics:
@@ -1474,7 +1466,7 @@ def build_scorecard(results_dir, previous, meta, threshold):
     case_comparison = compare_cases(c.case_outcomes, previous, meta)
     by_bench = {b["id"]: b for b in c.benchmarks}
     if core:
-        prepare_core(c, by_bench, meta.get("last_started"))
+        prepare_core(c, by_bench)
     for m in c.metrics:
         old = prev_metrics.get(m["id"], {})
         prev = old.get("value")
@@ -2747,7 +2739,6 @@ main .stick{height:100%;position:relative;display:flex;align-items:flex-end;just
 main .column{background:var(--bar);display:block;height:var(--v);width:clamp(20px,40%,41px);border-radius:4px 4px 0 0}
 main .point{position:absolute;bottom:calc(var(--top) + 4px);font-size:13px;line-height:1.3;font-weight:650;white-space:nowrap}
 main .state.miss.execution_error,main .bar-action.miss.execution_error .point{color:var(--danger);background:var(--rose)}
-main .state.miss.not_run,main .bar-action.miss.not_run .point,main .t-quiet{color:var(--soft);background:var(--quiet)}
 main .bar-action.miss .point{bottom:38%;padding:3px 7px;border-radius:5px;background:var(--gold);font-size:12px;color:var(--caution);font-weight:550}
 main .bar-label{font-size:12px;line-height:1.45;font-weight:600;display:block;padding:9px 1px 6px}
 main .bar-label small{display:block;font-size:11.5px;color:var(--soft);font-weight:400;margin-top:2px}
@@ -3046,7 +3037,7 @@ def render_core_html(card):
     badge = '<span class="chip">%s</span>' % esc(source) if source else ""
     p.append('</div></header><div class="body"><section class="panel brief" id="conclusions" aria-label="报告结论">'
              '<div class="headrow"><h3>报告结论%s</h3><div class="statusrow">' % badge)
-    colors = {"complete": "good", "execution_error": "bad", "not_run": "quiet"}
+    colors = {"complete": "good", "execution_error": "bad"}
     for key, text in zip((k for k in SCORING if c["counts"][k]), core_status(c["counts"])):
         p.append('<span class="t-%s">%s</span>' % (colors.get(key, "warn"), text))
     ai = c.get("analysis")
