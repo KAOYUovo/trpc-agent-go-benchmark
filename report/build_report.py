@@ -563,16 +563,24 @@ def collect_gaia(c):
         c.bench("gaia", "GAIA", "reasoning", "missing")
         return
     n = d.get("total")
+    internal = d.get("scorer") == "gaia-internal-v1"
+    label = "GAIA（内网评分）" if internal else "GAIA"
+    if internal:
+        note = "沿用内网 GAIA 的逐题判定。参考答案为纯数字时，允许相同数值带单位，不校验单位是否正确。"
+    elif d.get("scorer"):
+        note = "按 GAIA 官方答案匹配规则判分，分数仅适用于所选题集。"
+    else:
+        note = "历史自定义评分。"
     c.score("gaia", "accuracy", "GAIA 准确率", d.get("accuracy"), 100, "GAIA", headline=True, n=n, unit="%", passed=d.get("passed"))
     c.eff("gaia", "avg_tokens", "GAIA 平均 token", d.get("avg_tokens"), "tokens", False)
     c.eff("gaia", "avg_time", "GAIA 平均耗时", (d.get("avg_time_ms") or 0) / 1000.0 or None, "s", False)
     issues = []
     if d.get("timed_out"):
         issues.append("超时 %d 题" % d["timed_out"])
-    c.bench("gaia", "GAIA", "reasoning", coverage_status(n and d.get("accuracy") is not None and d.get("graded_cases") == n), n=n,
+    c.bench("gaia", label, "reasoning", coverage_status(n and d.get("accuracy") is not None and d.get("graded_cases") == n), n=n,
             coverage="%s 题（%s）" % (n, d.get("dataset") or "-"), issues=issues,
             counts=[sample_counts(n, d.get("graded_cases"), "题")],
-            note="按 GAIA 官方答案匹配规则判分，分数仅适用于所选题集。" if d.get("scorer") else "历史自定义评分")
+            note=note)
     c.benchmarks[-1].update(scorer=d.get("scorer"), timed_out=d.get("timed_out"), dataset=d.get("dataset"))
 
 
@@ -2408,13 +2416,13 @@ def core_details(b, metrics):
         result, hint = "准确率 " + headline, passed("accuracy") + " 正确"
         if b.get("timed_out"):
             hint += " · %d 题超时" % b["timed_out"]
-        left = [("官方规则匹配", passed("accuracy")), ("超时计错", number(b.get("timed_out"))),
+        left = [("判定通过", passed("accuracy")), ("超时计错", number(b.get("timed_out"))),
                 ("平均耗时", score("avg_time", 1))]
         right = []
         for r in b["failure_details"].get("gaia.accuracy", []):
             right.append((r["id"][:8], " · ".join([r["goal"], r["reason"]])))
         facts = [(b.get("dataset") or "当前题集", left), ("未通过题目", right or [("失败记录", "无明细")])]
-        note = "按官方规则匹配最终答案，已判失败的超时题保留在分母中。"
+        note = b["note"] + "已判失败的超时题保留在分母中。"
         if b["n"]:
             note += "每题影响本子集准确率 %.2f 个百分点。" % (100 / b["n"])
     if b["scoring_status"] == "blocked":
