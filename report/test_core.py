@@ -48,7 +48,7 @@ class CoreReportTests(unittest.TestCase):
             "token_usage": {"baseline": {"total": 100, "observed": 3},
                             "evolution": {"total": 110, "reviewer": 6, "observed": 3}}})
         self.write("tau-final", {"valid_simulations": 3, "simulations": 4, "expected_simulations": 4,
-                                 "scored_tasks": 2, "avg_reward": .67, "pass_hat_ks": {"1": .75},
+                                 "scored_tasks": 2, "avg_reward": .67, "pass_hat_ks": {"1": .731},
                                  "infra_error_count": 1, "coverage_ok": True})
         self.gaia()
 
@@ -56,6 +56,22 @@ class CoreReportTests(unittest.TestCase):
         path = self.root / stem / ("gaia/report.json" if stem == "gaia" else "summary.json")
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_text(json.dumps(data), encoding="utf-8")
+
+    def read(self, stem):
+        return json.loads((self.root / stem / "summary.json").read_text())
+
+    def full_skillcraft(self):
+        data = self.read("skillcraft-final")
+        data.update(expected_tasks=126, baseline_tasks=126, evolution_tasks=126,
+                    baseline_pass_rate=100 / 126, evolution_pass_rate=100 / 126)
+        for arm, _ in report.SKILLCRAFT_ARMS:
+            rows = data["case_outcomes"]["skillcraft." + arm + "_pass"]
+            rows[-1][-1] = False
+            rows.extend([[str(i), "s", False] for i in range(123)])
+            data["arm_counts"][arm].update(graded_tasks=126, ungraded_tasks=0)
+            data["token_usage"][arm]["observed"] = 126
+        self.write("skillcraft-final", data)
+        return data
 
     def lme(self, complete, limit=256):
         data = {"cases": 2, "answers": 6, "expected_cases": 2, "paired": 2 if complete else 1,
@@ -78,32 +94,44 @@ class CoreReportTests(unittest.TestCase):
     def test_coverage_and_real_zero(self):
         card = self.card()
         benches = report.bench_lookup(card)
-        self.assertEqual(card["conclusions"]["counts"], dict(complete=5, partial=2, blocked=2))
+        self.assertEqual(card["conclusions"]["counts"], dict(complete=5, execution_error=2, blocked=2, missing=0, not_run=0))
         self.assertEqual(benches["summary-lme"]["coverage_counts"], dict(ran=6, graded=5, planned=6))
         self.assertIsNone(benches["summary-lme"]["overview"]["value"])
         self.assertIsNone(benches["knowledge-zh"]["overview"]["value"])
         self.assertEqual(benches["memory-locomo"]["overview"]["display"], "0.000")
         self.assertEqual(benches["gaia"]["overview"]["display"], "0%")
-        self.assertEqual(benches["tau-retail"]["overview"]["display"], "75.00%")
+        self.assertEqual(benches["tau-retail"]["overview"]["display"], "—")
+        self.assertEqual(benches["tau-retail"]["execution_errors"], 1)
+        self.assertEqual(benches["tau-retail"]["missing_judgments"], 0)
+        self.assertEqual(benches["summary-lme"]["missing_judgments"], 1)
+        self.assertEqual(benches["summary-lme"]["execution_errors"], 0)
+        self.assertEqual(benches["anthropic_skills"]["overview"]["display"], "0%")
         self.assertEqual(benches["gaia"]["issues"], ["超时 1 题"])
         for out in (report.render_html(card), report.render_markdown(card)):
             self.assertNotIn("整体稳定", out)
-            for text in ("5 项评分完整", "2 项部分有效", "2 项待补评", "85 / 100", "1 题超时", "75.00%", "裁判空答"):
+            self.assertNotIn("73.10%", out)
+            self.assertNotIn("部分有效", out)
+            for text in ("5 项评分完整", "2 项执行异常", "2 项待补评", "100 / 800", "1 题超时", "裁判空答"):
                 self.assertIn(text, out)
         rendered = report.render_html(card)
         self.assertNotIn('class="column prior"', rendered)
-        self.assertEqual(rendered.count('class="column current"'), 7)
+        self.assertEqual(rendered.count('class="column current"'), 5)
 
     def test_group_effects_exclude_missing_labels(self):
         benches = report.bench_lookup(self.card())
         self.assertEqual(benches["activationbench"]["token_change_percent"], -75)
         skill = benches["skillcraft"]
-        self.assertEqual((skill["token_change_percent"], skill["quality_change"], skill["paired"]), (10, -1, 2))
+        self.assertNotIn("token_change_percent", skill)
+        self.assertNotIn("quality_change", skill)
+        self.assertEqual(skill["paired"], 2)
+        self.assertIsNone(skill["overview"]["value"])
+        self.assertNotIn("skillcraft.pairs", report.analysis_evidence(self.card()))
         self.assertEqual(skill["pairs"]["gained"], [("b", "s2")])
         self.assertEqual(skill["pairs"]["lost"], [("a", "s1")])
         self.assertEqual(skill["pairs"]["ungraded"], [("c", "")])
 
     def test_analysis_uses_aggregate_evidence_and_matched_tasks_only(self):
+        self.full_skillcraft()
         card = self.card()
         sk = report.bench_lookup(card)["skillcraft"]
         sk["case_diagnostics"] = {"evolution": [
@@ -114,7 +142,8 @@ class CoreReportTests(unittest.TestCase):
         data = report.analysis_input(card)
         facts = data["evidence"]
         self.assertTrue(set(report.CORE) <= set(facts))
-        self.assertEqual(data["benefit_sources"], ["activationbench.compare"])
+        self.assertEqual(data["benefit_sources"], ["activationbench.compare", "skillcraft.compare"])
+        self.assertEqual((sk["token_change_percent"], sk["quality_change"], sk["paired"]), (10, -1, 126))
         self.assertEqual(data["rejudge_sources"], ["summary-lme.judging"])
         self.assertIn("新增通过 1 道，新增失败 1 道", facts["skillcraft.pairs"])
         self.assertIn("1/1", facts["skillcraft.lost.tool_iteration_limit"])
@@ -130,8 +159,11 @@ class CoreReportTests(unittest.TestCase):
         card = self.card()
         items = {"benefits": [{"title": "动态激活", "analysis": "本批任务用量下降。",
                                "evidence": ["activationbench.compare"]}],
-                 "concerns": [], "actions": [{"priority": "P0", "title": "核对裁判", "analysis": "使用回答重判。",
-                                              "evidence": ["summary-lme.judging"]}]}
+                 "concerns": [{"title": "受控问答执行异常", "analysis": "部分请求失败。", "evidence": ["knowledge-zh"]}],
+                 "actions": [{"priority": "P0", "title": "核对执行情况", "analysis": "查看请求日志。",
+                              "evidence": ["knowledge-zh"]},
+                             {"priority": "P0", "title": "核对裁判", "analysis": "使用回答重判。",
+                              "evidence": ["summary-lme.judging"]}]}
         result = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(items)}}],
                   "usage": {"total_tokens": 91}}
         with patch.dict("os.environ", OPENAI_BASE_URL="https://example.invalid/v1/", OPENAI_API_KEY="test-secret"), \
@@ -247,11 +279,107 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(rgb["overview"]["display"], "100%")
         self.assertEqual(rgb["counts"][1]["graded_count"], 485)
 
+    def test_aggregation_requires_all_126_matching_skillcraft_pairs(self):
+        original = self.full_skillcraft()
+        good = self.card()
+        self.assertAlmostEqual(report.bench_lookup(good)["skillcraft"]["overview"]["value"], 100 / 126)
+        for n, mismatch in ((108, False), (126, True)):
+            with self.subTest(n=n):
+                data = json.loads(json.dumps(original))
+                data["baseline_tasks"] = data["evolution_tasks"] = data["expected_tasks"] = n
+                for arm, _ in report.SKILLCRAFT_ARMS:
+                    data["arm_counts"][arm]["graded_tasks"] = n
+                    del data["case_outcomes"]["skillcraft." + arm + "_pass"][n:]
+                if mismatch:
+                    data["case_outcomes"]["skillcraft.baseline_pass"][-1][1] = "changed-seed"
+                self.write("skillcraft-final", data)
+                card = self.card(good)
+                sk = report.bench_lookup(card)["skillcraft"]
+                self.assertEqual(sk["coverage_counts"]["planned"], 252)
+                self.assertIsNone(sk["overview"]["value"])
+                self.assertIsNone(sk["overview"]["previous"])
+                self.assertNotIn("skillcraft.evolution_pass", report.metric_lookup(card))
+                self.assertNotIn("skillcraft.pairs", report.analysis_evidence(card))
+
+    def test_activation_errors_suppress_scores_and_lead_actions(self):
+        old = self.card()
+        data = self.read("go-benchmarks-report")
+        # The provider may still publish numeric rates even when requests failed.
+        data["benchmarks"]["activationbench"].update(execution_errors=2, rate_limited=2)
+        for arm in ("static", "dynamic"):
+            data["case_outcomes"]["activationbench." + arm][0][2] = None
+        self.write("go-benchmarks-report", data)
+        card = self.card(old)
+        ab = report.bench_lookup(card)["activationbench"]
+        self.assertEqual((ab["scoring_status"], ab["paired"]), ("execution_error", 0))
+        self.assertIsNone(ab["overview"]["value"])
+        self.assertIsNone(ab["overview"]["previous"])
+        self.assertIsNone(ab["overview"]["delta"])
+        self.assertFalse(any(m["bench"] == "activationbench" for m in card["metrics"]))
+        self.assertNotIn("activationbench.dynamic", card["case_comparison"]["groups"])
+        self.assertEqual(report.bench_lookup(card)["toolsearch"]["overview"]["delta"], 0)
+        self.assertIn("HTTP 429", card["conclusions"]["verdict"])
+        self.assertIn("ActivationBench", card["conclusions"]["lines"][-1])
+        ai = report.analysis_input(card)
+        self.assertEqual(ai["execution_sources"][0], "activationbench")
+        self.assertNotIn("activationbench.compare", ai["evidence"])
+        self.assertNotIn("activationbench.history", ai["evidence"])
+        self.assertIn("0 / 1 对", ai["evidence"]["activationbench"])
+        with self.assertRaisesRegex(ValueError, "incomplete coverage"):
+            report.validate_analysis({"benefits": [], "concerns": [
+                {"title": "配对不足", "analysis": "静态和动态均无通过项。", "evidence": ["activationbench"]}],
+                "actions": []}, ai)
+        with self.assertRaisesRegex(ValueError, "another run"):
+            report.validate_analysis({"benefits": [], "concerns": [], "actions": [
+                {"priority": "P0", "title": "限流", "analysis": "对失败请求补判。", "evidence": ["activationbench"]}]}, ai)
+        with self.assertRaisesRegex(ValueError, "priority execution"):
+            report.validate_analysis({"benefits": [], "concerns": [], "actions": [
+                {"priority": "P0", "title": "先检查裁判", "analysis": "核对裁判输出。", "evidence": ["summary-lme"]}]}, ai)
+        for render in (report.render_html, report.render_markdown):
+            text = render(card)
+            self.assertIn("HTTP 429", text)
+            self.assertNotIn("动态通过率", text)
+
+    def test_interrupted_stage_is_not_a_judging_error(self):
+        card = report.build_scorecard(self.root / "none", None, dict(self.meta, last_started="tau-retail"), 2)
+        benches = report.bench_lookup(card)
+        self.assertEqual(benches["tau-retail"]["scoring_status"], "missing")
+        self.assertIn("已启动", benches["tau-retail"]["scoring_reason"])
+        self.assertEqual(benches["knowledge-zh"]["scoring_status"], "not_run")
+        self.assertEqual(card["conclusions"]["counts"]["not_run"], 5)
+        ai = report.analysis_input(card)
+        self.assertEqual(ai["blocked"], [])
+        self.assertNotIn("tau-retail", ai["evidence"])
+        self.assertNotIn("knowledge-zh", ai["evidence"])
+        self.assertIn("5 项未执行", report.render_html(card))
+        self.assertNotIn("补齐", card["conclusions"]["lines"][-1])
+
+    def test_distinguish_judge_failures_from_errors_and_valid_empty_answers(self):
+        tau = self.read("tau-final")
+        tau.update(judge_errors=1)
+        self.write("tau-final", tau)
+        memory = self.read("memory-final")
+        memory.update(extraction_errors=19)
+        self.write("memory-final", memory)
+        lme = self.read("summary-lme-final")
+        lme["summary"]["missing"] = {"execution": 1}
+        self.write("summary-lme-final", lme)
+        card = self.card()
+        benches = report.bench_lookup(card)
+        self.assertEqual(benches["tau-retail"]["scoring_status"], "blocked")
+        self.assertEqual(benches["tau-retail"]["execution_errors"], 0)
+        self.assertEqual(benches["summary-lme"]["scoring_status"], "execution_error")
+        self.assertEqual(report.analysis_input(card)["rejudge_sources"], [])
+        self.assertIsNone(benches["memory-locomo"]["overview"]["value"])
+        self.assertEqual(benches["memory-locomo"]["missing_judgments"], 0)
+        self.assertEqual(benches["memory-locomo"]["empty_answers"], 1)
+        self.assertIn("记忆提取失败 19 次", report.render_markdown(card))
+
     def test_no_artifacts_or_baseline(self):
         self.meta["model"] = '<script>alert("test")</script>'
         card = report.build_scorecard(self.root / "nothing", None, self.meta, 2)
-        self.assertEqual(card["conclusions"]["counts"]["blocked"], 9)
+        self.assertEqual(card["conclusions"]["counts"]["missing"], 9)
         html = report.render_html(card)
         self.assertNotIn('<script>alert(', html)
         self.assertNotIn('class="column current"', html)
-        self.assertIn("9 项待补评", report.render_markdown(card))
+        self.assertIn("9 项缺少结果", report.render_markdown(card))

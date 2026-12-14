@@ -123,6 +123,7 @@ type SummaryCase struct {
 
 type SummaryRun struct {
 	RunID           int           `json:"runId"`
+	ExecutionError  bool          `json:"executionError,omitempty"`
 	FinalEvalStatus string        `json:"finalEvalStatus"`
 	SessionID       string        `json:"sessionId"`
 	Turns           []SummaryTurn `json:"turns"`
@@ -191,6 +192,7 @@ func BuildSummaryFile(cfg BenchmarkConfig, result *evaluation.EvaluationResult, 
 			}
 			rs := SummaryRun{
 				RunID:           r.RunID,
+				ExecutionError:  r.ErrorMessage != "",
 				FinalEvalStatus: string(r.FinalEvalStatus),
 				SessionID:       r.SessionID,
 				Turns:           make([]SummaryTurn, 0, len(r.EvalMetricResultPerInvocation)),

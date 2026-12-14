@@ -268,9 +268,9 @@ func (e *AutoEvaluator) evaluateQA(
 }
 
 func qaResultFromError(qa dataset.QAItem, err error) *QAResult {
-	_ = err
 	m := metrics.QAMetrics{F1: 0, BLEU: 0}
 	return &QAResult{
+		ExecutionError:  err != nil,
 		QuestionID:      qa.QuestionID,
 		Question:        qa.Question,
 		Category:        qa.Category,

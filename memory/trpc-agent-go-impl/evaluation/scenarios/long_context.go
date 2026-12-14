@@ -91,6 +91,7 @@ func DefaultConfig() Config {
 
 // QAResult holds the result of a single QA evaluation.
 type QAResult struct {
+	ExecutionError  bool                `json:"execution_error,omitempty"`
 	AnswerMaxTokens int                 `json:"answer_max_tokens,omitempty"`
 	FinishReason    string              `json:"finish_reason,omitempty"`
 	QuestionID      string              `json:"question_id"`

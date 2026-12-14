@@ -11,13 +11,23 @@
 package scenarios
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"trpc.group/trpc-go/trpc-agent-go-benchmark/memory/trpc-agent-go-impl/evaluation/dataset"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
+
+func TestQAExecutionErrorIsDistinctFromEmptyAnswer(t *testing.T) {
+	failed := qaResultFromError(dataset.QAItem{}, errors.New("request failed"))
+	empty := QAResult{Predicted: ""}
+	if !failed.ExecutionError || empty.ExecutionError {
+		t.Fatal("only a failed request should mark the answer as an execution error")
+	}
+}
 
 func TestQAMemorySearchInstruction_SingleSearch(t *testing.T) {
 	got := qaMemorySearchInstruction(1)

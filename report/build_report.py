@@ -262,6 +262,7 @@ def collect_go(c):
         c.bench("toolsearch", "ToolSearch", "tool_use", status,
                 n=total, coverage="%d/4 模式" % len(modes), issues=issues,
                 counts=[outcome_counts(c, ["toolsearch.mode_" + k for k in modes], "次", total)])
+        c.benchmarks[-1]["execution_errors"] = sum(m.get("execution_errors", 0) for m in modes.values())
     else:
         c.bench("toolsearch", "ToolSearch", "tool_use", "missing")
 
@@ -277,6 +278,8 @@ def collect_go(c):
                 coverage="%s 题 × %s 轮" % (ab.get("tasks"), ab.get("runs")),
                 counts=[outcome_counts(c, ["activationbench." + k], "次", expected=trials, group=label)
                         for k, label in (("static", "静态"), ("dynamic", "动态"))])
+        c.benchmarks[-1].update(execution_errors=ab.get("execution_errors", 0),
+                                rate_limited=ab.get("rate_limited", 0))
     else:
         c.bench("activationbench", "ActivationBench", "tool_use", "missing")
 
@@ -326,6 +329,8 @@ def collect_go(c):
         if an.get("agent_case_failures"):
             c.benchmarks[-1]["case_failures"] = diagnostic_rows(
                 an["agent_case_failures"], "name", "group", (("failure_type", str), ("reason", str)))
+            c.benchmarks[-1]["execution_errors"] = sum(
+                r.get("failure_type") == "execution_error" for r in c.benchmarks[-1]["case_failures"])
     else:
         c.bench("anthropic_skills", "Anthropic Skills", "tool_use", "missing")
 
@@ -354,8 +359,12 @@ def collect_tau(c):
             issues.append("缺失 task %d 个" % len(d["missing_tasks"]))
         if d.get("termination_error"):
             issues.append("模拟报错 %d 次" % d["termination_error"])
-        if d.get("infra_error_count"):
-            issues.append("基础设施错误 %d 次" % d["infra_error_count"])
+        infra = d.get("infra_error_count") or 0
+        judge_errors = d.get("judge_errors", 0)
+        if infra > judge_errors:
+            issues.append("基础设施错误 %d 次" % (infra - judge_errors))
+        if judge_errors:
+            issues.append("裁判异常 %d 次" % judge_errors)
         c.bench(bid, label, "agent_task", coverage_status(d.get("coverage_ok")), n=n,
                 coverage="%s/%s 次模拟" % (d.get("simulations"), d.get("expected_simulations")), issues=issues,
                 counts=[sample_counts(n, valid, "次", d.get("expected_simulations"))])
@@ -364,7 +373,7 @@ def collect_tau(c):
             c.benchmarks[-1]["note"] = "官方平均奖励按模拟统计。pass^k 先逐任务计算连续 k 次全过的概率，再对任务取平均。排除基础设施错误。"
         c.benchmarks[-1]["error_count"] = d.get("error_count")
         c.benchmarks[-1].update(valid_simulations=valid, scored_tasks=d.get("scored_tasks"), expected_tasks=d.get("expected_tasks"),
-                                infra_error_count=d.get("infra_error_count"))
+                                infra_error_count=infra, execution_errors=infra - judge_errors, judge_errors=judge_errors)
 
 
 def collect_knowledge(c):
@@ -441,8 +450,8 @@ def collect_memory(c):
             coverage="%s/%s 题" % (n, d.get("expected_questions")),
             counts=[sample_counts(n, d.get("graded_questions"), "题", d.get("expected_questions"))],
             note="空回答 %d 题" % d["empty_answers"] if d.get("empty_answers") is not None else None)
-    for key in ("empty_answers", "answer_max_tokens", "empty_at_limit", "empty_known_usage",
-                "empty_finish_reasons", "sample_ids"):
+    for key in ("execution_errors", "extraction_errors", "extraction_rate_limited", "empty_answers",
+                "answer_max_tokens", "empty_at_limit", "empty_known_usage", "empty_finish_reasons", "sample_ids"):
         if key in d:
             c.benchmarks[-1][key] = d[key]
 
@@ -596,7 +605,8 @@ def collect_gaia(c):
             coverage="%s 题（%s）" % (n, d.get("dataset") or "-"), issues=issues,
             counts=[sample_counts(n, d.get("graded_cases"), "题")],
             note=note)
-    c.benchmarks[-1].update(scorer=d.get("scorer"), timed_out=d.get("timed_out"), dataset=d.get("dataset"))
+    c.benchmarks[-1].update(scorer=d.get("scorer"), timed_out=d.get("timed_out"), dataset=d.get("dataset"),
+                            execution_errors=d.get("execution_errors", 0))
 
 
 SOURCES = {
@@ -880,7 +890,10 @@ CORE = {
     "tau-retail": ("pass_hat_1", "τ² Retail", "Pass^1", "次模拟"),
     "gaia": ("accuracy", "GAIA", "准确率", "任务"),
 }
-SCORING = {"complete": "评分完整", "partial": "部分有效", "blocked": "待补评"}
+SCORING = {"complete": "评分完整", "execution_error": "执行异常", "blocked": "待补评",
+           "missing": "缺少结果", "not_run": "未执行"}
+RUN_ORDER = ("toolsearch", "activationbench", "anthropic_skills", "tau-retail", "gaia",
+             "knowledge-zh", "memory-locomo", "summary-lme", "skillcraft")
 MODE_NAMES = {"none": "全量挂载", "keyword": "关键词", "embedding": "向量", "dispatch": "统一调用"}
 LME_NAMES = {"long_context": "完整历史", "summary": "普通摘要", "summary_ondemand": "摘要加回查"}
 
@@ -894,7 +907,64 @@ def count_total(values):
     return sum(values) if values and None not in values else None
 
 
-def prepare_core(c, benches):
+def evaluation_status(b, complete, last_started):
+    """A missing artifact alone says nothing about whether the job ran."""
+    bid, counts = b["id"], b["coverage_counts"]
+    if b["status"] == "missing":
+        if b["issues"] or last_started == bid:
+            return "missing", "已启动，缺少最终结果"
+        if last_started in RUN_ORDER and RUN_ORDER.index(bid) > RUN_ORDER.index(last_started):
+            return "not_run", "流水线未执行到此项"
+        return "missing", "未取得结果，执行状态未知"
+    if b["status"] == "failed" and not b["counts"]:
+        return "missing", "结果格式无效"
+
+    failed = b.get("execution_errors", 0)
+    missing = counts["ran"] - counts["graded"] if None not in (counts["ran"], counts["graded"]) else 0
+    if bid == "knowledge-zh":
+        failed = len(b["controlled_failures"])
+        b["rate_limited"] = sum(r.get("error") == "rate_limited" for r in b["controlled_failures"])
+    elif bid == "summary-lme":
+        failed = sum(g.get("execution", 0) for g in b["missing_by_mode"].values())
+    elif bid == "skillcraft":
+        failed = sum(d.get("execution_issue") == "infrastructure"
+                     for rows in b["case_diagnostics"].values() for d in rows)
+    b["execution_errors"] = failed
+    b["missing_judgments"] = max(0, missing - failed)
+    reasons = []
+    if failed:
+        reasons.append("执行失败 %d 次" % failed)
+    if b.get("rate_limited"):
+        cause = "HTTP 429 限流" if bid == "activationbench" else "网关标记限流"
+        if failed == b["rate_limited"]:
+            reasons[0] = "%s %d 次" % (cause, failed)
+        else:
+            reasons.append("其中%s %d 次" % (cause, b["rate_limited"]))
+    if b.get("extraction_errors"):
+        reasons.append("记忆提取失败 %d 次" % b["extraction_errors"])
+        if b.get("extraction_rate_limited"):
+            reasons.append("其中 HTTP 429 限流 %d 次" % b["extraction_rate_limited"])
+    if b["missing_judgments"]:
+        if b.get("judge_errors") == b["missing_judgments"]:
+            reasons.append("裁判异常导致 %d 次缺判" % b["judge_errors"])
+        else:
+            reasons.append("缺少%s %d 次" % ("验收" if bid == "skillcraft" else "判定", b["missing_judgments"]))
+    if failed or b.get("extraction_errors"):
+        return "execution_error", "，".join(reasons)
+    if b["status"] == "failed":
+        return "execution_error", "评测执行或结果校验失败"
+    if b["missing_judgments"]:
+        return "blocked", "，".join(reasons)
+    if not complete:
+        if bid == "knowledge-zh" and bad_shards(b):
+            return "missing", "%d 个分片缺失或无效" % len(bad_shards(b))
+        if bid == "skillcraft":
+            return "missing", "双侧有效验收 %d / 126 对" % b["paired"]
+        return "missing", "计划样本、配对或评分结果不完整"
+    return "complete", ""
+
+
+def prepare_core(c, benches, last_started):
     metrics = {m["id"]: m for m in c.metrics}
     cases = {key: index_case_rows(rows) for key, rows in c.case_outcomes.items()}
     for bid, b in benches.items():
@@ -904,11 +974,14 @@ def prepare_core(c, benches):
             b["label"] = "τ² Retail"
         # Controlled RGB and retrieval are two different experiments.
         counts = b["counts"][:1] if bid == "knowledge-zh" else b["counts"]
+        if bid == "skillcraft":
+            for arm in counts:
+                arm["expected_count"] = 126
         ran = [x["run_count"] for x in counts]
         plan = [x["expected_count"] if x["expected_count"] is not None else x["run_count"] for x in counts]
         graded = [x["graded_count"] for x in counts]
         b["coverage_counts"] = {"ran": count_total(ran), "graded": count_total(graded), "planned": count_total(plan)}
-        complete = b["status"] == "ok" and bool(count_total(plan)) and graded == ran == plan
+        complete = b["status"] == "ok" and bool(count_total(plan)) and graded == ran == plan and key in metrics
         if bid == "knowledge-zh":
             complete = complete and all(bid + "." + k in metrics for k in PRIMARY_METRICS[bid])
         if bid == "summary-lme":
@@ -917,6 +990,7 @@ def prepare_core(c, benches):
         if bid == "activationbench":
             arms = [cases.get(bid + "." + k, {}) for k in ("static", "dynamic")]
             b["groups"] = {name: verdict_counts(arm) for name, arm in zip(("static", "dynamic"), arms)}
+            b["paired"] = sum(arms[0][k] is not None and arms[1][k] is not None for k in arms[0].keys() & arms[1].keys())
             complete = complete and arms[0].keys() == arms[1].keys() and "activationbench.static" in metrics
         if bid == "anthropic_skills":
             rows = cases.get("anthropic_skills.agent_suite", {})
@@ -932,18 +1006,16 @@ def prepare_core(c, benches):
                 pairs[category].append(pair)
             b["pairs"] = pairs
             b["paired"] = sum(len(items) for name, items in pairs.items() if name != "ungraded")
-            complete = complete and bool(plan) and b["paired"] == plan[0]
+            complete = complete and b["paired"] == 126 and not pairs["ungraded"] and "skillcraft.baseline_pass" in metrics
         if bid == "tau-retail":
             trials = cases.get("tau-retail.pass_hat_1", {})
             b["successful_simulations"] = verdict_counts(trials)["passed"] if trials else None
             b["invalid_tasks"] = sorted({cid for (cid, _), result in trials.items() if result is None})
-        if key not in metrics or not count_total(graded) or (not complete and bid in ("summary-lme", "knowledge-zh")):
-            b["scoring_status"] = "blocked"
-        else:
-            b["scoring_status"] = "complete" if complete else "partial"
+        b["scoring_status"], b["scoring_reason"] = evaluation_status(b, complete, last_started)
+    # Keep the cases and diagnostics, but never export a partial score or compare it later.
+    c.metrics = [m for m in c.metrics if benches[m["bench"]]["scoring_status"] == "complete"]
     for m in c.metrics:
-        b = benches[m["bench"]]
-        m["headline"] = m["id"] == b["primary_metric"] and b["scoring_status"] != "blocked"
+        m["headline"] = m["id"] == benches[m["bench"]]["primary_metric"]
 
 
 def number(n):
@@ -979,12 +1051,12 @@ def core_overview(card):
     metrics = metric_lookup(card)
     for b in card["benchmarks"]:
         m = metrics.get(b["primary_metric"], {})
-        score = m.get("value") if b["scoring_status"] != "blocked" else None
+        score = m.get("value")
         previous = m.get("prev") if score is not None and m.get("delta") is not None else None
         b["overview"] = {"metric": b["primary_metric"], "label": CORE[b["id"]][2],
                          "value": score, "scale": m.get("scale"), "unit": m.get("unit"),
                          "previous": previous, "delta": m.get("delta") if previous is not None else None,
-                         "display": chart_value(m) if score is not None else "待补评"}
+                         "display": chart_value(m) if score is not None else "—"}
     benches = bench_lookup(card)
     ab, sk = benches["activationbench"], benches["skillcraft"]
 
@@ -996,22 +1068,39 @@ def core_overview(card):
         ab["pass_change_pp"] = group_delta(ab, "static", "dynamic")
         ab["token_change_percent"] = rate_change(metrics.get("activationbench.dynamic_tokens", {}).get("value"),
                                                  metrics.get("activationbench.static_tokens", {}).get("value"))
-    if sk["counts"]:
+    if sk["scoring_status"] == "complete":
         expected = sk["counts"][0]["expected_count"]
         usage = sk.get("token_usage", {})
-        if expected and all(c["run_count"] == expected for c in sk["counts"]) and (
-                sk["paired"] + len(sk["pairs"]["ungraded"]) == expected):
-            sk["quality_change"] = group_delta(sk, "baseline_score", "evolution_score")
-            if all(usage.get(arm, {}).get("observed") == expected and "total" in usage[arm]
-                   and "passed_tasks" in sk["arm_counts"].get(arm, {}) for arm, _ in SKILLCRAFT_ARMS):
-                sk["token_change_percent"] = rate_change(usage["evolution"]["total"], usage["baseline"]["total"])
+        sk["quality_change"] = group_delta(sk, "baseline_score", "evolution_score")
+        if all(usage.get(arm, {}).get("observed") == expected and "total" in usage[arm]
+               and "passed_tasks" in sk["arm_counts"].get(arm, {}) for arm, _ in SKILLCRAFT_ARMS):
+            sk["token_change_percent"] = rate_change(usage["evolution"]["total"], usage["baseline"]["total"])
+
+
+def priority_issues(benches):
+    # Only actionable problems belong in P0. Missing archives are not judge failures.
+    return sorted((b for b in benches.values() if b["scoring_status"] in ("execution_error", "blocked")),
+                  key=lambda b: (b["scoring_status"] != "execution_error",
+                                 -b["execution_errors"] - b.get("extraction_errors", 0), -b["missing_judgments"]))
+
+
+def issue_action(b):
+    if b["scoring_status"] == "execution_error":
+        if b.get("extraction_errors"):
+            return "核对 LoCoMo 记忆提取日志，重新构建受影响的会话记忆后再测。"
+        return "先排查 %s 的执行错误，再补跑受影响的用例。" % b["label"]
+    if b["id"] == "summary-lme" and b.get("answers") == b["coverage_counts"]["planned"]:
+        return "用原回答补判 LongMemEval 缺失的判定。"
+    if b["id"] == "skillcraft":
+        return "核对 SkillCraft 评分器日志，补齐缺失的验收。"
+    return "核对 %s 的评分日志，补齐缺失的判定。" % b["label"]
 
 
 def core_conclusions(card):
     benches = bench_lookup(card)
     metrics = metric_lookup(card)
     counts = {k: sum(b["scoring_status"] == k for b in benches.values()) for k in SCORING}
-    blocked = [b["label"] for b in benches.values() if b["scoring_status"] == "blocked"]
+    priority = priority_issues(benches)
     baseline = card.get("baseline") or {}
     previous = card.get("previous_run")
     comparable = [metrics[b["primary_metric"]] for b in benches.values() if b["overview"]["delta"] is not None]
@@ -1043,9 +1132,15 @@ def core_conclusions(card):
             verdict = "没有可比的历史基线，本次只展示实测结果。"
             if baseline.get("reason"):
                 verdict += baseline["reason"]
-        if blocked:
-            verdict += "建议先补齐 %s，再建立版本基线。" % (" 和 ".join(blocked) if len(blocked) <= 2 else "%d 项缺评" % len(blocked))
+    if priority:
+        top = priority[0]
+        verdict = "%s %s，暂不出分。" % (top["label"], top["scoring_reason"]) + verdict
+    elif counts["missing"]:
+        verdict = "有 %d 项未取得完整结果。" % counts["missing"] + verdict
     gains, attention, actions = [], [], []
+    for b in priority[:2]:
+        attention.append("%s %s。" % (b["label"], b["scoring_reason"]))
+        actions.append(issue_action(b))
     ab = benches["activationbench"]
     cost = ab.get("token_change_percent")
     if cost is not None and ab.get("pass_change_pp") is not None:
@@ -1064,32 +1159,18 @@ def core_conclusions(card):
             "两组均通过 %d/%d 题" % (a, total) if a == z else "通过数 %d/%d → %d/%d" % (a, total, z, total))
         (gains if z > a and sk["scoring_status"] == "complete" else attention).append(text)
     grouped = benches["anthropic_skills"]["groups"].get("composed")
-    if grouped and grouped["graded"] and grouped["passed"] < grouped["graded"]:
+    if (benches["anthropic_skills"]["scoring_status"] == "complete" and grouped
+            and grouped["graded"] and grouped["passed"] < grouped["graded"]):
         attention.append("Anthropic Skills 组合题通过 %d/%d。" % (grouped["passed"], grouped["graded"]))
     lme = benches["summary-lme"]
     if lme["scoring_status"] == "complete":
         scores = [metrics["summary-lme.accuracy_" + mode]["value"] for mode in LME_MODE]
         if scores[1] < scores[0]:
             attention.append("普通摘要 %s，摘要加回查 %s。" % (percent(scores[1]), percent(scores[2])))
-    rgb = benches["knowledge-zh"]
-    if rgb["scoring_status"] == "blocked":
-        missing = bad_shards(rgb)
-        actions.append("排查 RGB 中文并补跑%s。" % (" %d 个分片" % len(missing) if missing else "缺失题目"))
-    if lme["scoring_status"] == "blocked":
-        empty = sum(group.get("empty", 0) for group in lme.get("missing_by_mode", {}).values())
-        if empty:
-            actions.append("LongMemEval 有 %d 次裁判空答，可用原回答重判。" % empty)
-        elif lme.get("answers") and lme.get("answers") == lme["coverage_counts"]["planned"]:
-            actions.append("用原回答重判 LongMemEval，统一裁判配置。")
-        else:
-            actions.append("补齐 LongMemEval 缺失的回答和判定。")
-    if blocked and not actions:
-        actions.append("补齐%s的评测结果。" % "、".join(blocked[:2]))
+    if not actions and counts["missing"]:
+        actions.append("核对缺少结果的任务是否完成以及最终制品是否归档。")
     if not actions and down:
         actions.append("复查 %s 的下降用例。" % benches[down[0]["bench"]]["label"])
-    if not actions and counts["partial"]:
-        partial = [b["label"] for b in benches.values() if b["scoring_status"] == "partial"]
-        actions.append("核对%s中缺少判定的样本。" % "、".join(partial[:2]))
     findings = [("功能收益", "".join(gains) or "本次没有可确认的同组收益。"),
                 ("重点关注", "".join(attention) or "查看各项明细中的未通过用例和执行异常。"),
                 ("优先处理", "".join(actions[:2]) or "保留本次评分卡，供后续相同口径的版本比较。")]
@@ -1098,7 +1179,7 @@ def core_conclusions(card):
             "regressions": [m["id"] for m in down if -points(m) >= card["threshold"]],
             "improvements": [m["id"] for m in up if points(m) >= card["threshold"]],
             "problems": [b["id"] for b in benches.values() if b["scoring_status"] != "complete" or b["issues"]],
-            "level": "warn" if blocked or counts["partial"] or down or not comparable else "good"}
+            "level": "warn" if counts["complete"] < len(CORE) or down or not comparable else "good"}
 
 
 def bad_shards(bench):
@@ -1112,10 +1193,21 @@ def analysis_evidence(card):
     facts = {}
     benches, metrics = bench_lookup(card), metric_lookup(card)
     for bid, b in benches.items():
+        # The table shows missing artifacts. They carry no result for the model to interpret.
+        if not b["counts"]:
+            continue
         view, n = b["overview"], b["coverage_counts"]
         score = "，%s %s" % (view["label"], view["display"]) if view["value"] is not None else ""
         facts[bid] = "%s · %s%s，有效评分 %s" % (
             b["label"], SCORING[b["scoring_status"]], score, fraction(n["graded"], n["planned"]))
+        if b["scoring_reason"]:
+            facts[bid] += "，" + b["scoring_reason"]
+        if bid == "activationbench" and b["scoring_status"] != "complete":
+            facts[bid] += "，静态有判定 %d 次，动态有判定 %d 次，同题配对覆盖 %s 对，无法比较两组表现" % (
+                b["groups"]["static"]["graded"], b["groups"]["dynamic"]["graded"],
+                fraction(b["paired"], b["counts"][0]["expected_count"]))
+        if bid == "skillcraft" and b["scoring_status"] != "complete":
+            facts[bid] += "，双侧验收齐全 %s 对" % fraction(b["paired"], 126)
         if view["previous"] is not None:
             facts[bid + ".history"] = "%s · 同口径历史基线 %s → 本次 %s" % (
                 b["label"], chart_value(metrics[b["primary_metric"]], "prev"), view["display"])
@@ -1138,10 +1230,11 @@ def analysis_evidence(card):
         if group.get("graded"):
             if key == "composed" and skills.get("composed_cases"):
                 label = "组合题产物验收"
-            groups.append("%s %d/%d" % (label, group["passed"], group["graded"]))
-    if groups:
-        facts["anthropic_skills.groups"] = "Anthropic Skills 通过数 · " + "，".join(groups)
-    if skills.get("composed_cases"):
+            groups.append("%s %d/%d（%s）" % (label, group["passed"], group["graded"],
+                                              percent(group["passed"] * 100 / group["graded"])))
+    if groups and skills["scoring_status"] == "complete":
+        facts["anthropic_skills.groups"] = "Anthropic Skills 分组通过率 · " + "，".join(groups)
+    if skills["scoring_status"] == "complete" and skills.get("composed_cases"):
         loaded, matched = (metrics["anthropic_skills." + key] for key, _, _ in SKILL_CHECKS)
         passed = [r for r in skills["composed_cases"] if r["artifact_passed"]]
         gaps = sum(bool(set(r["expected_skills"]) - set(r["matched_execution_skills"])) for r in passed)
@@ -1153,7 +1246,7 @@ def analysis_evidence(card):
                         for r in skills.get("case_failures", []))
         if no_output:
             facts["anthropic_skills.artifacts"] = "组合题中有 %d 道未生成产物，未通过验收。" % no_output
-    else:
+    elif skills["scoring_status"] == "complete":
         missing = sum(r["group"] == "composed" and "missing skill execution" in (r.get("reason") or "")
                       for r in skills.get("case_failures", []))
         if missing:
@@ -1165,7 +1258,7 @@ def analysis_evidence(card):
         facts["knowledge-zh.shards"] = "RGB 中文 · %d 个异常分片，受控判定 %s" % (
             len(shards), fraction(n["graded"], n["planned"]))
     memory = benches["memory-locomo"]
-    if memory.get("empty_answers") is not None:
+    if memory["scoring_status"] == "complete" and memory.get("empty_answers") is not None:
         facts["memory-locomo.answers"] = "LoCoMo 空答 %s 题，按零分计入" % number(memory["empty_answers"])
     scores = []
     for key, label in LOCOMO_CATEGORY.items():
@@ -1188,12 +1281,10 @@ def analysis_evidence(card):
         facts["skillcraft.compare"] = "SkillCraft 基线组 → 进化组 · 通过 %d/%d → %d/%d，全链路 Token %+.2f%%" % (
             sk["arm_counts"]["baseline"]["passed_tasks"], plan, sk["arm_counts"]["evolution"]["passed_tasks"],
             plan, sk["token_change_percent"])
-    if sk["paired"]:
+    if sk["scoring_status"] == "complete":
         pairs = sk["pairs"]
         facts["skillcraft.pairs"] = "%d 对任务中新增通过 %d 道，新增失败 %d 道" % (
             sk["paired"], len(pairs["gained"]), len(pairs["lost"]))
-        if pairs["ungraded"]:
-            facts["skillcraft.pairs"] += "，另有 %d 道缺判" % len(pairs["ungraded"])
         for key, arm, label in (("gained", "baseline", "新增通过中基线组"), ("lost", "evolution", "新增失败中进化组")):
             changes = set(map(tuple, pairs[key]))
             issues = [d["execution_issue"] for d in sk.get("case_diagnostics", {}).get(arm, [])
@@ -1202,23 +1293,31 @@ def analysis_evidence(card):
                 if code in issues:
                     facts["skillcraft." + key + "." + code] = "%s有 %d/%d 道%s" % (
                         label, issues.count(code), len(changes), name)
-    for bid, field, label in (("tau-retail", "infra_error_count", "τ² Retail 排除的基础设施异常"),
-                              ("gaia", "timed_out", "GAIA 超时并计错")):
-        if benches[bid].get(field):
-            facts[bid + ".issues"] = label + " %d 次" % benches[bid][field]
+    if benches["tau-retail"].get("judge_errors"):
+        facts["tau-retail.judging"] = "τ² Retail 裁判异常 %d 次，缺少有效奖励判定" % benches["tau-retail"]["judge_errors"]
+    if benches["gaia"].get("timed_out"):
+        facts["gaia.issues"] = "GAIA 超时并计错 %d 次" % benches["gaia"]["timed_out"]
     return facts
 
 
 ANALYSIS_PROMPT = """为工程团队写中文评测摘要，只陈述所引用证据能直接核对的本批结果。
 仅输出一个 JSON 对象，含以下三个数组。每个数组最多 3 条，证据不足时留空数组。
 benefits 仅引用 benefit_sources 中的同组对照，分别写任务通过情况和 Token 用量变化。
-concerns 选择有诊断价值的观察，优先写通过数持平时的逐题得失、用量变化、未通过的子集和执行异常。
-actions 总共最多 3 条。先列 P0，每条针对 blocked 中的一套待补评项。如有剩余名额，最多再写一条 P1，
-指出最值得复查的异常样本以及要对照的同题记录。建议仅写在 actions 中。
+concerns 和 actions 优先说明执行异常，再写缺判，最后分析评分完整的项目。
+若 execution_sources 非空，concerns 和 actions 的第一条都要引用 execution_sources 的首个证据 ID，
+说明该项的执行问题和影响，首条行动为 P0。正文不写字段名和内部排序规则。
+执行异常或缺判时只描述原因和评分覆盖，不评论通过、答错、得分变化或收益。
+execution_sources 中的请求执行失败，须排查后补跑受影响的任务。不能写成缺判、补判或重判。
+记忆提取失败时应重建受影响会话的记忆，再跑问答。只有已执行但裁判未返回结果才属于缺判。
+配对覆盖只说明两侧是否都有判定。无配对时只写“两组无法比较”，不推断任何一侧全都缺判。
+缺少最终结果不能推断执行失败、模型答错或需要补判。记忆提取失败次数不能换算为答错题数。
+actions 最多 3 条。P0 仅处理 blocked 中的项目，按给定顺序优先排查执行错误，再补判。
+如有剩余名额，最多写一条 P1，指出值得复查的样本和对照记录。建议仅写在 actions 中。
 
 标题点明对象和结果，正文用一句话补充对照或分项事实。中英文之间留空格，避免分号和冒号。
 用“通过率提高”“本批组合题均未通过”等可核对的表述，按实际证据选词。
-Anthropic Skills 组合题分开描述产物验收、技能加载和命令匹配。命令未匹配不能推断任务失败或技能未使用。
+Anthropic Skills 各组题量不同，只比较通过率。分开描述产物验收、技能加载和命令匹配。
+命令未匹配不能推断任务失败或技能未使用。只建议核对已有的记录，不推测并发、重试等配置。
 通过率不写成满分。Token 只表示用量，不推算价格、费用或净收益。避免“变贵”“全军覆没”“显著”“大幅”等词。
 不推断未验证的原因，不把小样本推广为整体能力。缺少执行记录不等于未执行，缺判不等于答错。
 提到空答时写清是裁判还是被测模型。只有 rejudge_sources 支持使用已有回答重判。
@@ -1235,12 +1334,15 @@ def analysis_input(card):
     benches = bench_lookup(card)
     controls = [key for key in ("activationbench.compare", "skillcraft.compare", "summary-lme.modes")
                 if key in facts and benches[key.split(".")[0]]["scoring_status"] == "complete"]
-    blocked = [k for k, b in benches.items() if b["scoring_status"] == "blocked"]
+    priority = priority_issues(benches)
+    blocked = [b["id"] for b in priority]
+    execution = [b["id"] for b in priority if b["scoring_status"] == "execution_error"]
     lme = benches["summary-lme"]
     rejudge = []
-    if "summary-lme" in blocked and lme.get("answers") and lme["answers"] == lme["coverage_counts"]["planned"]:
+    if lme["scoring_status"] == "blocked" and lme.get("answers") and lme["answers"] == lme["coverage_counts"]["planned"]:
         rejudge.append("summary-lme.judging")
-    return {"evidence": facts, "benefit_sources": controls, "blocked": blocked, "rejudge_sources": rejudge}
+    return {"evidence": facts, "benefit_sources": controls, "blocked": blocked,
+            "execution_sources": execution, "rejudge_sources": rejudge}
 
 
 def request_analysis(model, data):
@@ -1293,12 +1395,25 @@ def validate_analysis(items, data):
                 raise ValueError("no evidence for rejudging")
             if section == "benefits" and not set(refs) <= set(data["benefit_sources"]):
                 raise ValueError("missing controlled comparison")
+            targets = {k.split(".")[0] for k in refs}
+            if targets.intersection(data["blocked"]) and re.search("通过|正确率|准确率|得分下降|退化", text):
+                raise ValueError("incomplete coverage is not a task outcome")
+            if targets.intersection(data["execution_sources"]) and re.search("缺判|补判|重判", text):
+                raise ValueError("execution failure requires another run")
+            if "anthropic_skills.groups" in refs and "通过数" in text:
+                raise ValueError("unequal group sizes")
+            if re.search(r"blocked|execution_sources|benefit_sources|rejudge_sources", text):
+                raise ValueError("analysis contains internal field names")
             if section == "actions":
-                targets = {k.split(".")[0] for k in refs}
                 if len(targets) != 1 or row["priority"] not in ("P0", "P1"):
                     raise ValueError("invalid action")
                 if row["priority"] == "P0" and not targets <= set(data["blocked"]):
                     raise ValueError("action has no blocked result")
+    if data["execution_sources"]:
+        first = data["execution_sources"][0]
+        if (any(not items[k] or first not in items[k][0]["evidence"] for k in ("concerns", "actions"))
+                or items["actions"][0]["priority"] != "P0"):
+            raise ValueError("missing priority execution issue")
 
 
 def add_analysis(card):
@@ -1359,7 +1474,7 @@ def build_scorecard(results_dir, previous, meta, threshold):
     case_comparison = compare_cases(c.case_outcomes, previous, meta)
     by_bench = {b["id"]: b for b in c.benchmarks}
     if core:
-        prepare_core(c, by_bench)
+        prepare_core(c, by_bench, meta.get("last_started"))
     for m in c.metrics:
         old = prev_metrics.get(m["id"], {})
         prev = old.get("value")
@@ -1530,7 +1645,8 @@ def skillcraft_tables(card, bench):
     counts = bench.get("arm_counts") or {}
     by_arm = bench.get("case_diagnostics") or {}
     summary, cases = [], []
-    execution = {"": "正常", "tool_iteration_limit": "达到工具调用上限", "timeout": "执行超时", "agent_error": "Agent 执行异常"}
+    execution = {"": "正常", "tool_iteration_limit": "达到工具调用上限", "timeout": "执行超时", "agent_error": "Agent 执行异常",
+                 "infrastructure": "基础设施异常"}
     for arm, label in SKILLCRAFT_ARMS:
         totals = counts.get(arm, {})
         summary.append([label] + [totals.get(key, "未记录") for key in SKILLCRAFT_COUNTS])
@@ -2024,8 +2140,6 @@ def benchmark_detail(card, row, bench, metrics):
         p.append('<div class="scroll"><table class="detail-table"><thead><tr><th>指标 / 单位</th><th>基线</th><th>本次</th><th>实测变化</th></tr></thead><tbody>')
         for m in ms:
             role = "主指标" if m["id"] in row["metrics"] else "辅助指标"
-            if bench.get("scoring_status") == "blocked" and m["kind"] == "score":
-                role = "仅已判样本"
             unit = "%" if m["id"].startswith("tau-retail.pass_hat_") else m["unit"]
             label = '%s <small>%s · %s</small>' % (esc(m["label"]), esc(unit), role)
             change = metric_change(m)
@@ -2258,8 +2372,48 @@ def core_details(b, metrics):
     bid = b["id"]
     headline = b["overview"]["display"]
     counts = b["coverage_counts"]
-    if not b["counts"]:
-        return ("—", "未取得结果", [], " ".join(b["issues"]) or "本次缺少评测结果，请检查对应制品。")
+    if b["scoring_status"] != "complete":
+        reason = b["scoring_reason"]
+        if not b["counts"]:
+            return "—", reason, [], " ".join(b["issues"]) or "此项不参与成绩和基线比较。"
+        groups = b["counts"][:1] if bid == "knowledge-zh" else b["counts"]
+        left = [(g["group"] or CORE[bid][3], fraction(g["graded_count"], g["expected_count"]
+                 if g["expected_count"] is not None else g["run_count"])) for g in groups]
+        right = []
+        if bid in ("activationbench", "skillcraft", "summary-lme"):
+            left.append(("同题有效配对", fraction(b["paired"], groups[0]["expected_count"])))
+        if bid == "activationbench":
+            for name, label in (("static", "静态"), ("dynamic", "动态")):
+                values = b["groups"][name]
+                right.append((label + "已判用例通过数", number(values["passed"])))
+                right.append((label + "未获判定", number(values["total"] - values["graded"])))
+        if bid == "knowledge-zh":
+            right.append(("涉及异常的分片", number(len(bad_shards(b)))))
+        if bid == "skillcraft":
+            right.append(("每组固定计划", "126 道任务"))
+            if b["pairs"]["ungraded"]:
+                right.append(("缺少配对判定", "、".join((x + " " + v).strip() for x, v in b["pairs"]["ungraded"][:3])))
+        if bid == "summary-lme":
+            for code, label in (("empty", "裁判空答"), ("invalid", "非法判词"), ("request", "裁判请求失败")):
+                n = sum(g.get(code, 0) for g in b["missing_by_mode"].values())
+                if n:
+                    right.append((label, "%d 次" % n))
+        if bid == "tau-retail" and b.get("invalid_tasks"):
+            right.append(("缺少有效判定的任务", "、".join(b["invalid_tasks"])))
+        if bid == "memory-locomo" and b.get("empty_answers") is not None:
+            right.append(("模型正常返回空答", "%d 题，按零分计" % b["empty_answers"]))
+        for key, label in (("execution_errors", "执行失败"), ("extraction_errors", "记忆提取失败"),
+                           ("rate_limited", "其中限流"), ("missing_judgments", "缺少判定"),
+                           ("judge_errors", "其中裁判异常")):
+            if b.get(key):
+                right.append((label, "%d 次" % b[key]))
+        facts = [("有效评分 / 计划", left)]
+        if right:
+            facts.append(("异常与判定", right))
+        note = "本项不出正式成绩，不与基线比较。"
+        if b.get("extraction_errors"):
+            note += "记忆提取按后台任务计数，无法直接换算为受影响的题数。"
+        return "—", reason, facts, note
 
     def metric(key):
         return metrics.get(bid + "." + key, {})
@@ -2387,32 +2541,17 @@ def core_details(b, metrics):
         note = "逐题取官方分数的均值。空答按零分计入，用满预算是排查线索，是否截断以结束原因为准。"
     elif bid == "summary-lme":
         left, right = [], []
-        missing = {}
+        planned = b["counts"][0]["expected_count"]
         for mode, label in LME_NAMES.items():
             key = "accuracy_" + mode
-            m = metric(key)
-            n = m.get("n") or 0
-            correct = passed(key)
-            if b["scoring_status"] == "complete":
-                correct += " · " + chart_value(m)
-            left.append((label, correct if n else "无有效判定"))
-            expected = b["counts"][0]["expected_count"]
-            right.append((label, number(expected - n) if expected is not None else "计划数未记录"))
-            for reason, count in b["missing_by_mode"][mode].items():
-                missing[reason] = missing.get(reason, 0) + count
-        planned = b["counts"][0]["expected_count"]
-        right.append(("三组均有效的题目", fraction(b.get("paired"), planned)))
-        issue_labels = {"empty": "裁判空答", "invalid": "非法判词", "request": "裁判请求失败",
-                        "execution": "执行失败", "ungraded": "无判定"}
-        issues = ["%s %d 次" % (issue_labels[k], missing[k]) for k in issue_labels if missing.get(k)]
+            left.append((label, passed(key) + " · " + chart_value(metric(key))))
+            right.append((label, fraction(metric(key)["n"], planned)))
+        right.append(("三组均有效的题目", fraction(b["paired"], planned)))
         result = "摘要准确率 " + headline
-        hint = " · ".join(issues) or "三组可配对 %s 题" % number(b.get("paired"))
-        facts = [("已判样本 · 正确 / 有效", left), ("每组 %s 题 · 缺失判定" % number(planned), right)]
+        hint = "三组可配对 %s 题" % number(b["paired"])
+        facts = [("已判样本 · 正确 / 有效", left), ("有效评分 / 计划", right)]
         note = "%s 份回答含文本。裁判预算 %s Token。" % (number(b.get("answers")), number(b.get("judge_max_tokens")))
-        if b["scoring_status"] == "complete":
-            note += "各模式分别构建上下文，准确率差异包含摘要生成的影响。末次调用的 Token 不代表全链路开销。"
-        else:
-            note += "缺判与答错分开统计，补齐裁判结果后再比较三种模式。"
+        note += "各模式分别构建上下文，准确率差异包含摘要生成的影响。末次调用的 Token 不代表全链路开销。"
     elif bid == "skillcraft":
         plan = b["counts"][0]["expected_count"]
         arms = [b["arm_counts"].get(k, {}) for k, _ in SKILLCRAFT_ARMS]
@@ -2422,9 +2561,6 @@ def core_details(b, metrics):
         result = ("两组通过率 " if same else "进化组通过率 ") + headline
         hint = "各 %s" % fraction(totals[0], plan) if same else " → ".join(fraction(n, plan) for n in totals)
         pairs = b["pairs"]
-        if pairs["ungraded"]:
-            missing = sum(a.get("ungraded_tasks", 0) for a in arms)
-            hint += " · 缺 %d 次验收" % missing if missing else " · 有未配对任务"
         left = [("通过数", " → ".join(number(v) for v in totals)),
                 ("平均质量分", score("baseline_score", 2) + " → " + score("evolution_score", 2)),
                 ("全链路 Token", score("baseline_tokens") + " → " + score("evolution_tokens")),
@@ -2438,10 +2574,8 @@ def core_details(b, metrics):
             left.append(("全链路 Token 变化", "%+.2f%%" % b["token_change_percent"]))
         right = [(label, number(len(pairs[key]))) for key, label in
                  (("both_pass", "均通过"), ("gained", "失败 → 通过"), ("lost", "通过 → 失败"), ("both_fail", "均失败"))]
-        if pairs["ungraded"]:
-            right.append(("缺少配对判定", "、".join((x + " " + v).strip() for x, v in pairs["ungraded"][:3])))
         facts = [("基线组 → 进化组", left), ("有双侧验收的 %s 对任务" % number(b["paired"]), right)]
-        note = "通过率以每组计划的 %s 道任务为分母。缺判不算通过，也不参与逐题变化。全链路 Token 含评审开销。" % number(plan)
+        note = "通过率以每组计划的 %s 道任务为分母。两组的任务和种子须一一对应。全链路 Token 含评审开销。" % number(plan)
     elif bid == "tau-retail":
         result, hint = "Pass^1 " + headline, "Pass^2 " + chart_value(metric("pass_hat_2"))
         left = [("有效模拟", number(counts["graded"])), ("成功次数", number(b["successful_simulations"])),
@@ -2469,8 +2603,6 @@ def core_details(b, metrics):
         note = b["note"] + "已判失败的超时题保留在分母中。"
         if b["n"]:
             note += "每题影响本子集准确率 %.2f 个百分点。" % (100 / b["n"])
-    if b["scoring_status"] == "blocked":
-        result = "—"
     return result, hint, facts, note
 
 
@@ -2528,8 +2660,7 @@ main summary small{display:block;font-size:12px;color:var(--soft);line-height:1.
 main .cover{font-size:13px}
 main .state{justify-self:start;display:inline-flex;gap:5px;align-items:center;line-height:1.65;font-size:12px;padding:2px 7px;border-radius:5px;white-space:nowrap;font-weight:500}
 main .state.full{color:var(--positive);background:var(--mint)}
-main .state.part{color:var(--caution);background:var(--gold)}
-main .state.miss{color:var(--danger);background:var(--rose)}
+main .state.miss{color:var(--caution);background:var(--gold)}
 main .facts{padding:14px 18px 16px;display:grid;align-items:start;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 28px;font-size:13px}
 main .facts h3{font-size:13px;color:var(--brand);font-weight:600;line-height:1.6;margin-bottom:5px}
 main .line{display:flex;align-items:baseline;justify-content:space-between;gap:6px 14px;padding:5px 0;border-bottom:1px solid var(--edge)}
@@ -2603,7 +2734,6 @@ main .graph .headrow{padding:14px 18px 3px}
 main .keys{display:flex;gap:6px 16px;font-size:12px;color:var(--soft);flex-wrap:wrap}
 main .keys span{display:inline-flex;align-items:center;gap:6px}
 main .keys i{width:12px;height:10px;display:inline-block;border-radius:2px;background:var(--bar)}
-main .keys i.part,main .part .column{background:var(--hatching)}
 main .keys .needs{color:var(--caution)}
 main .plot{--high:137px;position:relative;margin:31px 15px 0 58px;display:grid;grid-template-columns:repeat(9,minmax(0,1fr));isolation:isolate}
 main .scale{position:absolute;inset:0 0 auto;height:var(--high);pointer-events:none;z-index:-1}
@@ -2616,6 +2746,8 @@ main .bar-action[aria-pressed="true"] .bar-label{color:var(--brand)}
 main .stick{height:100%;position:relative;display:flex;align-items:flex-end;justify-content:center}
 main .column{background:var(--bar);display:block;height:var(--v);width:clamp(20px,40%,41px);border-radius:4px 4px 0 0}
 main .point{position:absolute;bottom:calc(var(--top) + 4px);font-size:13px;line-height:1.3;font-weight:650;white-space:nowrap}
+main .state.miss.execution_error,main .bar-action.miss.execution_error .point{color:var(--danger);background:var(--rose)}
+main .state.miss.not_run,main .bar-action.miss.not_run .point,main .t-quiet{color:var(--soft);background:var(--quiet)}
 main .bar-action.miss .point{bottom:38%;padding:3px 7px;border-radius:5px;background:var(--gold);font-size:12px;color:var(--caution);font-weight:550}
 main .bar-label{font-size:12px;line-height:1.45;font-weight:600;display:block;padding:9px 1px 6px}
 main .bar-label small{display:block;font-size:11.5px;color:var(--soft);font-weight:400;margin-top:2px}
@@ -2722,7 +2854,7 @@ document.querySelectorAll(".sources a").forEach(link=>link.addEventListener("cli
 
 
 def core_status(counts):
-    return ["%d 项%s" % (counts[k], label) for k, label in SCORING.items()]
+    return ["%d 项%s" % (counts[k], label) for k, label in SCORING.items() if counts[k]]
 
 
 def core_header(run, previous):
@@ -2751,6 +2883,9 @@ def report_time(run):
 def core_notes(b, result, hint, facts, note):
     """Concise, accessible chart readout including the actual denominator."""
     counts = b["coverage_counts"]
+    if b["scoring_status"] != "complete":
+        coverage = "有效评分 %s。" % fraction(counts["graded"], counts["planned"]) if b["counts"] else ""
+        return coverage + hint + "。" + note
     pieces = ["有效评分 %s %s。" % (fraction(counts["graded"], counts["planned"]), CORE[b["id"]][3])]
     if result != "—":
         pieces.append(result + "。")
@@ -2773,8 +2908,8 @@ def core_chart(card, summaries):
              '<div class="headrow"><h3>主指标概览 <small>按各项满分折算柱高</small></h3><div class="keys">']
     if any(b["overview"]["previous"] is not None for b in card["benchmarks"]):
         parts.append('<span><i class="prior"></i>历史基线</span>')
-    parts.append('<span><i></i>评分完整</span><span><i class="part"></i>部分有效</span>'
-                 '<span class="needs">待补评留空</span></div></div>'
+    parts.append('<span><i></i>评分完整</span>'
+                 '<span class="needs">评分不完整时留空</span></div></div>'
                  '<div class="plot" role="group" aria-label="选择任意一项查看样本数和统计口径">'
                  '<div class="scale" aria-hidden="true">')
     for value in range(100, -1, -25):
@@ -2791,7 +2926,7 @@ def core_chart(card, summaries):
                 chart_value(metric, "prev"), view["display"], metric_change(metric), note)
         elif card.get("previous_run") and metric.get("comparison_reason"):
             note += "历史对比已跳过，%s。" % metric["comparison_reason"]
-        state = {"blocked": "miss", "partial": "part", "complete": "full"}[b["scoring_status"]]
+        state = "full" if view["value"] is not None else "miss " + b["scoring_status"]
         height = view["value"] * 100 / view["scale"] if view["value"] is not None else 0
         top = max(height, view["previous"] * 100 / view["scale"]) if compare else height
         parts.append('<button type="button" class="bar-action %s" aria-pressed="false" '
@@ -2803,7 +2938,7 @@ def core_chart(card, summaries):
         if view["value"] is not None:
             parts.append('<span class="column current"></span>')
         parts.append('<span class="point">%s</span></span><span class="bar-label">%s<small>%s</small></span></button>' %
-                     (esc(view["display"]), short, label))
+                     (esc(view["display"] if view["value"] is not None else SCORING[b["scoring_status"]]), short, label))
     parts.append('</div><div class="readout" aria-live="polite" aria-atomic="true"><strong>读图</strong>'
                  '<span>柱顶保留原始单位。LoCoMo 满分为 1，各项只与自身历史比较。选择柱子可查看样本数。</span></div></section>')
     return "".join(parts)
@@ -2825,10 +2960,10 @@ def record_rows(b):
                  "execution": "执行失败", "ungraded": "未评分"}
         yield "缺判明细", ("题号", "模式", "原因"), [
             (r["id"], LME_NAMES[r["mode"]], names[r["reason"]]) for r in b["ungraded"]]
-    if b.get("pairs"):
+    if b.get("pairs") and b["scoring_status"] == "complete":
         yield "同次构建逐题变化", ("任务", "试验条件", "基线组 → 进化组"), [
             (task, variant or "—", label) for key, label in
-            (("gained", "失败 → 通过"), ("lost", "通过 → 失败"), ("ungraded", "缺少判定"))
+            (("gained", "失败 → 通过"), ("lost", "通过 → 失败"))
             for task, variant in b["pairs"][key]]
 
 
@@ -2845,8 +2980,8 @@ def core_row(card, b, dim, detail, facts):
     bid, status = b["id"], b["scoring_status"]
     main, hint, groups, note = facts
     counts = b["coverage_counts"]
-    state = {"blocked": "miss", "partial": "part", "complete": "full"}[status]
-    red = status == "blocked" or (bid == "anthropic_skills" and b["groups"].get("composed", {}).get("passed") == 0)
+    state = "full" if status == "complete" else "miss " + status
+    red = status == "execution_error" or (status == "complete" and bid == "anthropic_skills" and b["groups"].get("composed", {}).get("passed") == 0)
     p = ['<details class="bench" id="row-%s"><summary><span class="domain">%s</span>'
          '<span class="name" data-dim="%s">%s</span><span class="result%s">%s<small>%s</small></span>'
          '<span class="cover">%s<small>%s</small></span><span class="state %s">%s</span></summary>' %
@@ -2911,7 +3046,9 @@ def render_core_html(card):
     badge = '<span class="chip">%s</span>' % esc(source) if source else ""
     p.append('</div></header><div class="body"><section class="panel brief" id="conclusions" aria-label="报告结论">'
              '<div class="headrow"><h3>报告结论%s</h3><div class="statusrow">' % badge)
-    p.extend('<span class="t-%s">%s</span>' % pair for pair in zip(("good", "warn", "bad"), core_status(c["counts"])))
+    colors = {"complete": "good", "execution_error": "bad", "not_run": "quiet"}
+    for key, text in zip((k for k in SCORING if c["counts"][k]), core_status(c["counts"])):
+        p.append('<span class="t-%s">%s</span>' % (colors.get(key, "warn"), text))
     ai = c.get("analysis")
     if ai:
         p.append('<a class="jump" href="#chart">看柱状图 ↓</a>')
