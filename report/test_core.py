@@ -434,6 +434,17 @@ class CoreReportTests(unittest.TestCase):
             for expected in ("91.28%（参考 493/500）", "83.61% · 250 / 299", "799 / 800", "0.375（参考 4/5）"):
                 self.assertIn(expected, text)
 
+    def test_locomo_execution_failures_are_not_empty_answers(self):
+        self.write("memory-final", dict(questions=3, expected_questions=3, graded_questions=2,
+                                        execution_errors=1, empty_answers=1, official_score=.5))
+        collector = report.Collector(self.root, "memory-final", core=True)
+        report.collect_memory(collector)
+        self.assertEqual(next(m["value"] for m in collector.metrics if m["id"] == "memory-locomo.empty_rate"), 50)
+        memory = report.bench_lookup(self.card())["memory-locomo"]
+        self.assertEqual((memory["execution_errors"], memory["missing_judgments"]), (1, 0))
+        self.assertTrue(memory["overview"]["is_reference"])
+        self.assertEqual(memory["overview"]["display"], "0.500")
+
     def test_locomo_checks_never_change_official_or_reference_scores(self):
         for partial in (False, True):
             if partial:

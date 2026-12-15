@@ -496,8 +496,9 @@ def collect_memory(c):
         label = LOCOMO_CATEGORY.get(cat, cat) + ("拒答准确率" if cat == "adversarial" else " F1")
         c.score("memory-locomo", "official_" + cat, label, value.get("official_score"), 1,
                 "按题型", n=value.get("count"))
-    if n and d.get("empty_answers") is not None:
-        c.eff("memory-locomo", "empty_rate", "LoCoMo 空答率", 100 * d["empty_answers"] / n, "%", False)
+    responses = (n or 0) - d.get("execution_errors", 0)
+    if responses > 0 and d.get("empty_answers") is not None:
+        c.eff("memory-locomo", "empty_rate", "LoCoMo 空答率", 100 * d["empty_answers"] / responses, "%", False)
     c.bench("memory-locomo", "LoCoMo", "memory", coverage_status(d.get("coverage_ok") and d.get("official_score") is not None), n=n,
             coverage="%s/%s 题" % (n, d.get("expected_questions")),
             counts=[sample_counts(n, d.get("graded_questions"), "题", d.get("expected_questions"))],

@@ -20,20 +20,29 @@ def score(data, conversations):
         if len(source) != len(rows):
             raise ValueError("Incomplete LoCoMo sample")
         inputs = []
+        answered = []
         for qa, row in zip(source, rows):
             if qa["question"] != row["question"]:
                 raise ValueError("Question mismatch: " + row["question_id"])
+            # A failed request has no answer to grade. A successful empty response still scores zero.
+            if row.get("execution_error"):
+                row["metrics"]["official_score"] = None
+                continue
+            answered.append(row)
             # Category 5 checks refusal phrases and does not use the distractor.
             inputs.append(dict(category=qa["category"], answer=qa.get("answer", ""),
                                prediction=row["predicted"]))
+        if not inputs:
+            continue
         values, _, _ = eval_question_answering(inputs)
-        for row, value in zip(rows, values):
+        for row, value in zip(answered, values):
             row["metrics"]["official_score"] = float(value)
             categories[row["category"]].append(float(value))
             scores.append(float(value))
-    data["summary"]["official_score"] = mean(scores)
-    for name, values in categories.items():
-        data["by_category"][name]["official_score"] = mean(values)
+    data["summary"]["official_score"] = mean(scores) if scores else None
+    for name, group in data["by_category"].items():
+        values = categories[name]
+        group["official_score"] = mean(values) if values else None
 
 
 if __name__ == "__main__":
