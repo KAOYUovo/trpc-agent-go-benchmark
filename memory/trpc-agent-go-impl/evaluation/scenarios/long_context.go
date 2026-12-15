@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go-benchmark/memory/trpc-agent-go-impl/evaluation/dataset"
 	"trpc.group/trpc-go/trpc-agent-go-benchmark/memory/trpc-agent-go-impl/evaluation/metrics"
+	"trpc.group/trpc-go/trpc-agent-go/memory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
@@ -138,6 +139,9 @@ type SampleResult struct {
 	Overall     metrics.CategoryMetrics            `json:"overall"`
 	TotalTimeMs int64                              `json:"total_time_ms"`
 	TokenUsage  *TokenUsage                        `json:"token_usage,omitempty"`
+
+	// Only included when the auto scenario requests a pre-QA snapshot.
+	MemorySnapshot []*memory.Entry `json:"memory_snapshot,omitzero"`
 }
 
 // Evaluator is the interface for scenario evaluators.

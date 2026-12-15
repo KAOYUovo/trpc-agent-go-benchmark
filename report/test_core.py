@@ -434,6 +434,32 @@ class CoreReportTests(unittest.TestCase):
             for expected in ("91.28%（参考 493/500）", "83.61% · 250 / 299", "799 / 800", "0.375（参考 4/5）"):
                 self.assertIn(expected, text)
 
+    def test_locomo_checks_never_change_official_or_reference_scores(self):
+        for partial in (False, True):
+            if partial:
+                self.write_partial_aggregates()
+            before = report.bench_lookup(self.card())["memory-locomo"]
+            data = self.read("memory-final")
+            data["memory_checks"] = {
+                "extraction_coverage": dict(passed=2, graded=3, total=4),
+                "retrieval_recall": dict(passed=0, graded=2, total=2),
+                "semantic_accuracy": dict(passed=0, graded=0, total=3)}
+            self.write("memory-final", data)
+            card = self.card()
+            after = report.bench_lookup(card)["memory-locomo"]
+            for key in ("overview", "scoring_status", "coverage_counts"):
+                self.assertEqual(before[key], after[key])
+            if not partial:
+                metrics = report.metric_lookup(card)
+                self.assertFalse(metrics["memory-locomo.extraction_coverage"]["headline"])
+                self.assertEqual(metrics["memory-locomo.retrieval_recall"]["value"], 0)
+                self.assertNotIn("memory-locomo.semantic_accuracy", metrics)
+            for render in (report.render_html, report.render_markdown):
+                text = render(card)
+                for value in ("记忆提取覆盖率", "66.67% · 2 / 3 · 未评 1", "记忆检索召回率",
+                              "0% · 0 / 2", "语义回答正确率", "— · 未评 3"):
+                    self.assertIn(value, text)
+
     def write_partial_verdicts(self):
         data = self.read("go-benchmarks-report")
         data["benchmarks"]["toolsearch"]["modes"]["keyword"].update(execution_errors=1, score=None)

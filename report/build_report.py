@@ -51,6 +51,11 @@ LOCOMO_CATEGORY = {
     "open-domain": "开放域",
     "adversarial": "对抗",
 }
+LOCOMO_CHECKS = {
+    "extraction_coverage": "记忆提取覆盖率",
+    "retrieval_recall": "记忆检索召回率",
+    "semantic_accuracy": "语义回答正确率",
+}
 RAGAS_LABEL = {
     "faithfulness": "忠实度",
     "answer_relevancy": "答案相关性",
@@ -501,6 +506,13 @@ def collect_memory(c):
                 "answer_max_tokens", "empty_at_limit", "empty_known_usage", "empty_finish_reasons", "sample_ids"):
         if key in d:
             c.benchmarks[-1][key] = d[key]
+    if d.get("memory_checks"):
+        c.benchmarks[-1]["memory_checks"] = d["memory_checks"]
+        for key, label in LOCOMO_CHECKS.items():
+            check = d["memory_checks"].get(key)
+            if check and check["graded"]:
+                c.score("memory-locomo", key, label, check["passed"] / check["graded"], 1,
+                        "记忆辅助指标", n=check["graded"], unit="%", passed=check["passed"])
 
 
 def collect_summary(c):
@@ -1044,6 +1056,9 @@ def reference_scores(b, metrics, cases):
         # These aggregates already exclude ungraded answers. In particular, τ²
         # averages per-task pass^k, not the success rate across all simulations.
         scores = {k: m for k, m in metrics.items() if m["bench"] == bid and m["kind"] == "score" and m["n"]}
+        if bid == "memory-locomo":
+            # Only official per-category scores can reconstruct an incomplete QA mean.
+            scores = {k: m for k, m in scores.items() if k.startswith("memory-locomo.official_")}
         if bid == "memory-locomo" and b["primary_metric"] not in scores:
             n = sum(m["n"] for m in scores.values())
             if n:
@@ -2555,6 +2570,20 @@ def history_note(b):
     return ""
 
 
+def memory_check_rows(b):
+    rows = []
+    for key, label in LOCOMO_CHECKS.items():
+        check = b.get("memory_checks", {}).get(key)
+        if not check:
+            continue
+        passed, n = check["passed"], check["graded"]
+        value = percent(100 * passed / n) + " · " + fraction(passed, n) if n else "—"
+        if n < check["total"]:
+            value += " · 未评 %s" % number(check["total"] - n)
+        rows.append((label, value))
+    return rows
+
+
 def core_details(b, metrics):
     """A single set of plain-text facts for HTML and Markdown."""
     bid = b["id"]
@@ -2609,6 +2638,8 @@ def core_details(b, metrics):
         facts.append(("有效评分 / 计划", left))
         if right:
             facts.append(("异常与判定", right))
+        if b.get("memory_checks"):
+            facts.append(("记忆辅助指标", memory_check_rows(b)))
         view = b["overview"]
         result = view["label"] + " " + annotated_score(dict(view, display=headline)) if view["is_reference"] else "—"
         if references and not view["is_reference"]:
@@ -2740,8 +2771,12 @@ def core_details(b, metrics):
                           fraction(b["empty_at_limit"], b["empty_known_usage"])))
         for reason, count in (b.get("empty_finish_reasons") or {}).items():
             right.append(("空答结束原因 · " + reason, number(count)))
-        facts = [("官方分项", left), ("回答状态", right)]
+        checks = memory_check_rows(b)
+        facts = [("官方分项", left), ("辅助指标与回答状态" if checks else "回答状态", checks + right)]
         note = "逐题取官方分数的均值。空答按零分计入，用满预算是排查线索，是否截断以结束原因为准。"
+        if checks:
+            note += ("辅助指标仅统计有效判定。提取按题库标注的事实逐条核对，检索按非对抗题统计，"
+                     "未搜索或证据不全算未命中。语义判分含对抗题的拒答。")
     elif bid == "summary-lme":
         left, right = [], []
         planned = b["counts"][0]["expected_count"]

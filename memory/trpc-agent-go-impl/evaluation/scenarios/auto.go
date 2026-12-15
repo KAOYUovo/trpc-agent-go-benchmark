@@ -127,6 +127,21 @@ func (e *AutoEvaluator) Evaluate(
 		)
 	}
 
+	result := &SampleResult{SampleID: sample.SampleID}
+	if e.config.DebugDumpMemories {
+		// Capture the store before QA, independently of what the agent retrieves.
+		entries, err := e.memoryService.ReadMemories(ctx, userKey, e.config.DebugMemLimit)
+		if err != nil {
+			log.Printf("Memory snapshot unavailable for %s: %v", sample.SampleID, err)
+		} else {
+			// An empty store is a measured miss. An unreadable store is ungraded.
+			if entries == nil {
+				entries = []*memory.Entry{}
+			}
+			result.MemorySnapshot = entries
+		}
+	}
+
 	// Phase 2: Answer questions via agent with memory_search.
 	qaMemSvc := &noAutoMemoryService{inner: e.memoryService}
 	qaAgent := newAutoQAAgent(
@@ -142,7 +157,6 @@ func (e *AutoEvaluator) Evaluate(
 	)
 	defer qaRunner.Close()
 
-	result := &SampleResult{SampleID: sample.SampleID}
 	result.QAResults = make([]*QAResult, 0, len(sample.QA))
 	catAgg := metrics.NewCategoryAggregator()
 	var sampleUsage TokenUsage
