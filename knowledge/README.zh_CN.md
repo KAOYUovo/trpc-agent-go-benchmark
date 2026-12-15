@@ -158,7 +158,7 @@ CRITICAL RULES(IMPORTANT !!!):
 
 中文受控评测由 `score_rgb.py` 调用 Knowledge 服务。准备好 `dataset/rgb/rgb_data` 下的原始文件并启动本机服务后，可运行 `python score_rgb.py zh 0 100 rgb.jsonl`。每次回答单独写入一行，记录题号、模式和评分或错误类别。用同一分片、同一配置和同一输出文件补跑时，会跳过已有评分的题目。新评测请使用新文件。
 
-`main.py` 单独评估端到端检索。逐题分数保存在 `sample_debug[].scores`，检索失败的占位回答和无效评分不计入有效数。
+`main.py` 用实际检索后的回答计算 RGB 中文的端到端答案命中率，分母为成功执行的题数。按 [RGB 匹配规则](https://github.com/chen700564/RGB/blob/master/evalue.py)，每组答案至少命中一个别名才算答对。空答和拒答算未命中，执行失败记为 `null` 并排除。每题的 `sample_debug` 记录包含题号 `rgb_id` 和命中结果 `answer_hit`。RAGAS 辅助分单独保存在 `scores`，缺评不影响命中判定。
 
 #### RGB 实际加载策略（与代码一致）
 

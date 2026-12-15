@@ -157,7 +157,7 @@ The English portion includes 3 subsets with different QA characteristics:
 
 For the Chinese controlled benchmark, start the local Knowledge service and put the RGB data in `dataset/rgb/rgb_data`. Run `python score_rgb.py zh 0 100 rgb.jsonl` to score one shard. Each completed request records the question ID, mode and either a verdict or a safe error category. Reuse the output file only for the same shard and configuration to skip already scored cases. Use a fresh file for a new run.
 
-The separate retrieval evaluation in `main.py` records individual scores in `sample_debug[].scores`. Failed requests and invalid scores are excluded from valid assessment counts.
+For Chinese RGB, `main.py` computes the end-to-end answer hit rate over successful requests using the actual retrieval answers. The [RGB matching rules](https://github.com/chen700564/RGB/blob/master/evalue.py) require a match in every answer group, accepting any alias within a group. Empty answers and refusals count as misses. Failed requests are marked `null` and excluded. Each `sample_debug` record contains `rgb_id` and `answer_hit`. Missing RAGAS diagnostics in `scores` do not affect the hit rate.
 
 > **Loading strategy (consistent with code):**
 > - **Document source**: Original JSON files from `en / en_int / en_fact` subsets.

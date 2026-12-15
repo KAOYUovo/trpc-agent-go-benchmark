@@ -79,8 +79,9 @@ SMALL_SAMPLE = 30
 
 
 class Collector(object):
-    def __init__(self, results_dir, source=None, ignore_input=False):
+    def __init__(self, results_dir, source=None, ignore_input=False, core=False):
         self.root = Path(results_dir)
+        self.core = core
         self.source = source
         self.ignore_input = ignore_input
         self.active = False
@@ -234,13 +235,43 @@ SKILL_CHECKS = (
 )
 
 
+def collect_search(c, modes):
+    # A full-catalog run is the control, never a fourth search mode.
+    planned = len(SEARCH_MODES) * max((modes[k]["total"] for k in SEARCH_MODES if k in modes), default=6)
+    cases = {mode: index_case_rows(c.case_outcomes.get("toolsearch.mode_" + mode, [])) for mode in MODE_NAMES}
+    ran = graded = passed = errors = 0
+    for mode, label in MODE_NAMES.items():
+        counts = verdict_counts(cases[mode])
+        n = counts["graded"]
+        if n:
+            c.score("toolsearch", "mode_" + mode, label + "通过率", counts["passed"] / n, 1,
+                    "工具调用轨迹", n=n, unit="%", passed=counts["passed"])
+        if mode in SEARCH_MODES:
+            group = modes.get(mode, {})
+            ran += group.get("total", 0)
+            graded += n
+            passed += counts["passed"]
+            errors += group.get("execution_errors", 0)
+    if graded:
+        c.score("toolsearch", "search_sessions", "搜索会话通过率", passed / graded, 1,
+                "工具调用轨迹", n=graded, unit="%", passed=passed)
+    c.bench("toolsearch", "ToolSearch", "tool_use", coverage_status(graded == planned),
+            n=ran, coverage="搜索模式 %d/%d 段会话" % (graded, planned),
+            counts=[sample_counts(ran, graded, "段", planned, "搜索会话")])
+    control = cases["none"]
+    comparable = None not in control.values() and all(control.keys() == cases[k].keys() for k in SEARCH_MODES)
+    c.benchmarks[-1].update(execution_errors=errors, control_comparable=comparable)
+
+
 def collect_go(c):
     data = c.load("go-benchmarks-report", "summary.json")
     benches = (data or {}).get("benchmarks") or {}
 
     ts = benches.get("toolsearch") or {}
     modes = ts.get("modes") or {}
-    if modes:
+    if modes and c.core:
+        collect_search(c, modes)
+    elif modes:
         total = 0
         for mode in ("none", "keyword", "embedding", "dispatch"):
             m = modes.get(mode)
@@ -402,17 +433,33 @@ def collect_knowledge(c):
                         n=valid, metric_shards=shard_counts.get(key))
             runs = d.get("controlled_runs", 0)
             graded = d.get("controlled_graded", runs)
-            issues = [] if graded == 800 else ["受控材料问答不完整，不能用 RAGAS 代替官方成绩"]
+            issues = [] if graded == 800 else ["受控材料问答已判定 %s/800 次" % graded]
             if n != 500:
-                issues.append("辅助检索链路仅运行 %s/500 题" % n)
+                issues.append("检索链路仅运行 %s/500 题" % n)
             if d.get("errors"):
                 issues.append("检索链路报错 %d 条" % d["errors"])
-            c.bench(bid, label, "rag", coverage_status(d.get("coverage_ok") and graded == 800),
-                    n=runs, coverage="%s/800 次" % graded, issues=issues,
-                    counts=[sample_counts(runs, graded, "次", 800, "受控问答"),
-                            sample_counts(n, d.get("retrieval_graded"), "题", 500, "检索")],
-                    note="300 题分别测抗噪和拒答，另各 100 题测整合和反事实。检索链路单独使用 RAGAS 诊断。")
-            c.benchmarks[-1].update(sample_ids=d.get("sample_ids"), controlled_failures=d.get("controlled_failures", []),
+            counts = [sample_counts(runs, graded, "次", 800, "受控问答")]
+            if c.core:
+                # These are the actual retrieved answers, independent of both
+                # the controlled tests and RAGAS judge availability.
+                rows = index_case_rows(c.case_outcomes.get("knowledge-zh.answer_hit", []))
+                hits = verdict_counts(rows)
+                valid, passed = hits["graded"], hits["passed"]
+                if valid:
+                    c.score(bid, "answer_hit", "端到端答案命中率", passed / valid, 1, "端到端检索",
+                            unit="%", n=valid, passed=passed)
+                counts.append(sample_counts(n, valid, "题", 500, "检索问答"))
+                c.bench(bid, label, "rag", coverage_status(valid == n == 500 and not bad_shards(d)),
+                        n=n, coverage="检索问答 %d/500 题" % valid, issues=issues, counts=counts,
+                        note="端到端命中率按 RGB 答案组匹配。受控问答和 RAGAS 各自计分。")
+                c.benchmarks[-1].update(controlled_ids=d.get("sample_ids"), retrieval_graded=d.get("retrieval_graded"))
+            else:
+                counts.append(sample_counts(n, d.get("retrieval_graded"), "题", 500, "检索"))
+                c.bench(bid, label, "rag", coverage_status(d.get("coverage_ok") and graded == 800),
+                        n=runs, coverage="%s/800 次" % graded, issues=issues, counts=counts,
+                        note="300 题分别测抗噪和拒答，另各 100 题测整合和反事实。检索链路单独使用 RAGAS 诊断。")
+                c.benchmarks[-1]["sample_ids"] = d.get("sample_ids")
+            c.benchmarks[-1].update(controlled_failures=d.get("controlled_failures", []),
                                     shards=d.get("shards", {}), retrieval_errors=d.get("errors"))
             continue
         incomplete = [key for key, counts in sorted(shard_counts.items()) if sum(counts.values()) < n]
@@ -646,6 +693,7 @@ CASE_SERIES = {
     **{"toolsearch.mode_" + m: ("ToolSearch", m, None)
        for m in ("none", "keyword", "embedding", "dispatch")},
     "anthropic_skills.agent_suite": ("Anthropic Skills", "Agent 用例", None),
+    "knowledge-zh.answer_hit": ("RGB 中文", "端到端答案命中", None),
     "activationbench.static": ("ActivationBench", "静态全量挂载", None),
     "activationbench.dynamic": ("ActivationBench", "动态按需激活", None),
     **{bid + ".pass_hat_1": ("τ² " + domain, "pass^1", "tau2_commit")
@@ -762,6 +810,8 @@ def compare_cases(current, previous, meta):
 
 
 def case_series_for_score(mid):
+    if mid == "toolsearch.search_sessions":
+        return ["toolsearch.mode_" + mode for mode in SEARCH_MODES]
     if mid == "toolsearch.sessions":
         return ["toolsearch." + mode for mode in PRIMARY_METRICS["toolsearch"]]
     if mid == "anthropic_skills.agent_pass_rate":
@@ -814,15 +864,18 @@ def coverage_mismatch(metric, old, bench, prev_bench, case_groups):
 def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_run, *, reference=False):
     if run.get("model") != prior_run.get("model"):
         return "模型不同"
+    if bench.get("primary_metric") and bench["primary_metric"] != prev_bench.get("primary_metric"):
+        return "主指标已变更，需按新口径重算基线"
     if bench.get("sample_ids") != prev_bench.get("sample_ids"):
         return "题集不同或未记录"
+    if (bench["id"] == "knowledge-zh" and metric["id"].split(".")[-1] in RGB_METRICS
+            and bench.get("controlled_ids") != prev_bench.get("controlled_ids")):
+        return "受控题集不同"
     if any(bench.get(k) != prev_bench.get(k) for k in ("scorer", "judge_max_tokens", "answer_max_tokens")):
         return "指标口径不同"
     if bench.get("primary_metric"):
         if not reference and (bench.get("scoring_status") != "complete" or prev_bench.get("scoring_status") != "complete"):
             return "评分不完整"
-        if bench["primary_metric"] != prev_bench.get("primary_metric"):
-            return "指标口径不同"
         revisions = {"memory-locomo": ("locomo_commit",), "gaia": ("gaia_dataset",),
                      "knowledge-zh": ("embedding_model", "embedding_dimensions"),
                      "summary-lme": ("embedding_model", "embedding_dimensions"),
@@ -899,10 +952,10 @@ def dimension_changes(card):
 CORE_INPUTS = {"go-benchmarks-report", "tau-final", "gaia", "knowledge-zh-final",
                "memory-final", "summary-lme-final", "skillcraft-final"}
 CORE = {
-    "toolsearch": ("sessions", "工具搜索", "会话通过率", "会话"),
+    "toolsearch": ("search_sessions", "工具搜索", "搜索会话通过率", "搜索会话"),
     "activationbench": ("dynamic", "动态激活", "任务通过率", "次执行"),
     "anthropic_skills": ("agent_pass_rate", "技能执行", "用例通过率", "Agent 任务"),
-    "knowledge-zh": ("noise", "RGB 中文", "受控抗噪准确率", "受控问答"),
+    "knowledge-zh": ("answer_hit", "RGB 中文", "端到端答案命中率", "检索问答"),
     "memory-locomo": ("official_score", "LoCoMo", "QA 均分", "问题"),
     "summary-lme": ("accuracy_summary", "上下文压缩", "摘要准确率", "判定"),
     "skillcraft": ("evolution_pass", "SkillCraft", "进化组通过率", "验收"),
@@ -911,6 +964,7 @@ CORE = {
 }
 SCORING = {"complete": "评分完整", "execution_error": "执行异常", "blocked": "待补评", "missing": "缺少结果"}
 MODE_NAMES = {"none": "全量挂载", "keyword": "关键词", "embedding": "向量", "dispatch": "统一调用"}
+SEARCH_MODES = ("keyword", "embedding", "dispatch")
 LME_NAMES = {"long_context": "完整历史", "summary": "普通摘要", "summary_ondemand": "摘要加回查"}
 # Use the same mode as the primary metric for historical cost comparisons.
 CORE_TOKENS = {"activationbench": ("dynamic_tokens", "动态激活总 Token"),
@@ -940,8 +994,7 @@ def evaluation_status(b, complete):
     failed = b.get("execution_errors", 0)
     missing = counts["ran"] - counts["graded"] if None not in (counts["ran"], counts["graded"]) else 0
     if bid == "knowledge-zh":
-        failed = len(b["controlled_failures"])
-        b["rate_limited"] = sum(r.get("error") == "rate_limited" for r in b["controlled_failures"])
+        failed = b["retrieval_errors"] or 0
     elif bid == "summary-lme":
         failed = sum(g.get("execution", 0) for g in b["missing_by_mode"].values())
     elif bid == "skillcraft":
@@ -987,7 +1040,7 @@ def reference_scores(b, metrics, cases):
     bid = b["id"]
     if not b["counts"]:
         return {}
-    if bid in ("knowledge-zh", "summary-lme", "tau-retail", "memory-locomo"):
+    if bid in ("toolsearch", "knowledge-zh", "summary-lme", "tau-retail", "memory-locomo"):
         # These aggregates already exclude ungraded answers. In particular, τ²
         # averages per-task pass^k, not the success rate across all simulations.
         scores = {k: m for k, m in metrics.items() if m["bench"] == bid and m["kind"] == "score" and m["n"]}
@@ -1011,11 +1064,6 @@ def reference_scores(b, metrics, cases):
             name = b["primary_metric"] if bid == "anthropic_skills" else key
             scores[name] = dict(bench=bid, label=CASE_SERIES[key][1], value=100 * passed / n,
                                 scale=100, unit="%", n=n, passed=passed)
-    if bid == "toolsearch" and scores:
-        n = sum(m["n"] for m in scores.values())
-        passed = sum(m["passed"] for m in scores.values())
-        scores[b["primary_metric"]] = dict(bench=bid, label="会话通过率", value=100 * passed / n,
-                                           scale=100, unit="%", n=n, passed=passed)
     return scores
 
 
@@ -1028,7 +1076,7 @@ def prepare_core(c, benches):
         if bid == "tau-retail":
             b["label"] = "τ² Retail"
         # Controlled RGB and retrieval are two different experiments.
-        counts = b["counts"][:1] if bid == "knowledge-zh" else b["counts"]
+        counts = b["counts"][1:] if bid == "knowledge-zh" else b["counts"]
         if bid == "skillcraft":
             for arm in counts:
                 arm["expected_count"] = 126
@@ -1037,8 +1085,6 @@ def prepare_core(c, benches):
         graded = [x["graded_count"] for x in counts]
         b["coverage_counts"] = {"ran": count_total(ran), "graded": count_total(graded), "planned": count_total(plan)}
         complete = b["status"] == "ok" and bool(count_total(plan)) and graded == ran == plan and key in metrics
-        if bid == "knowledge-zh":
-            complete = complete and all(bid + "." + k in metrics for k in PRIMARY_METRICS[bid])
         if bid == "summary-lme":
             complete = (complete and len(counts) == 3 and b.get("paired") == counts[0]["expected_count"]
                         and all(bid + ".accuracy_" + k in metrics for k in LME_MODE))
@@ -1133,7 +1179,7 @@ def reference_history(b, prior, score, old, groups, run, prior_run):
             n, prev_n = rows[0]["current_graded"], rows[0]["baseline_graded"]
         metric["matched"] = matched
     else:
-        # RGB, LoCoMo and LongMemEval store aggregates, not per-question scores.
+        # LoCoMo and LongMemEval store aggregates, not per-question scores.
         if not n or not prev_n:
             return None
         before, current = old["value"], score["value"]
@@ -1165,14 +1211,16 @@ def core_overview(card, prev_benches, prev_metrics):
             graded, planned = m["n"], b["coverage_counts"]["planned"]
             if b["id"] in ("activationbench", "summary-lme", "skillcraft"):
                 planned = b["counts"][1]["expected_count"]
-            elif b["id"] == "knowledge-zh":
-                planned = RGB_PLAN[0][2]
             elif b["id"] == "tau-retail":
                 graded = b["valid_simulations"]
             if b["id"] == "activationbench":
                 b["overview"]["label"] = "动态通过率"
             b["overview"].update(graded=graded, planned=planned)
         prior = prev_benches.get(b["id"])
+        if (prior and prior.get("status") != "missing" and score is not None
+                and b["primary_metric"] != prior.get("primary_metric")):
+            b["history_reason"] = "主指标已变更，需按新口径重算基线"
+            continue
         if prior and (reference or prior.get("scoring_status") != "complete"):
             old = prior.get("reference_scores", prev_metrics).get(b["primary_metric"])
             history = reference_history(b, prior, m, old, card["case_comparison"]["groups"],
@@ -1309,8 +1357,7 @@ def core_conclusions(card):
 
 def bad_shards(bench):
     shards = bench.get("shards", {})
-    return sorted(set(shards.get("invalid", []) + shards.get("missing", []) +
-                      [r["shard"] for r in bench.get("controlled_failures", [])]))
+    return sorted(set(shards.get("invalid", []) + shards.get("missing", [])))
 
 
 def analysis_evidence(card):
@@ -1328,6 +1375,9 @@ def analysis_evidence(card):
         view, n = b["overview"], b["coverage_counts"]
         facts[bid] = "%s · %s %s，有效评分 %s" % (
             b["label"], view["label"], view["display"], fraction(n["graded"], n["planned"]))
+        if bid == "knowledge-zh":
+            hit = metrics[b["primary_metric"]]
+            facts[bid] += "，实际检索后命中 %d/%d 题" % (hit["passed"], hit["n"])
         if view["previous"] is not None:
             m = metrics[b["primary_metric"]]
             history = "%s · %s，历史基线 %s → 本次 %s（%s）" % (
@@ -1348,7 +1398,11 @@ def analysis_evidence(card):
         if m.get("n") and m.get("passed") is not None:
             modes.append("%s %d/%d" % (label, m["passed"], m["n"]))
     if modes:
-        facts["toolsearch.modes"] = "工具搜索通过数 · " + "，".join(modes)
+        facts["toolsearch.modes"] = "各模式通过会话数（全量挂载只作对照） · " + "，".join(modes)
+    rgb = [metrics["knowledge-zh." + name] for name in RAG_PRIMARY if "knowledge-zh." + name in metrics]
+    if rgb:
+        facts["knowledge-zh.retrieval"] = "实际检索问答辅助指标 · " + "，".join(
+            "%s %.3f（%s 题）" % (m["label"], m["value"], number(m["n"])) for m in rgb)
     ab = benches["activationbench"]
     if ab.get("token_change_percent") is not None:
         facts["activationbench.compare"] = "静态挂载 → 动态激活 · 通过率 %s → %s，Token %+.2f%%" % (
@@ -1428,6 +1482,8 @@ actions 只建议复查上述表现对应的样本、工具调用、产物或对
 引用参考对比时注明是共同有效样本或汇总结果的变化，不能推断全部任务的表现。
 没有历史对比时只描述本批对照或当前表现，不推断版本进退。静态与动态、基线组与进化组、摘要的不同模式均属同次对照。
 比较动态激活或技能进化时，同时说明通过情况和 Token 用量。LongMemEval 各模式只使用“准确率”，不称通过率。
+ToolSearch 只统计关键词、向量和统一调用，全量挂载单列对照。
+RGB 主指标为实际检索后命中全部标准答案组的比例。命中不能说明所有内容都有依据。RAGAS 答案正确性均分与命中率不可直接比较。
 基础设施、限流、补跑、缺判、评分覆盖已有独立明细，不写入结论和行动。不把观察到的差异归因于未核实的框架改动。
 每条围绕一个结论。benefits 和 concerns 不重复引用同一个对照。建议仅写在 actions 中，每条行动限一套评测。
 正文直接比较谁高、谁低或持平，避免“接近”“偏低”等缺少参照的表述。不同分组的通过率差异不能说明失败原因。
@@ -1553,7 +1609,7 @@ def build_scorecard(results_dir, previous, meta, threshold):
         for stem in stems:
             if core and stem not in CORE_INPUTS:
                 continue
-            part = Collector(results_dir, stem)
+            part = Collector(results_dir, stem, core=core)
             try:
                 collect(part)
             except (OSError, ValueError, KeyError, TypeError, AttributeError,
@@ -2508,7 +2564,7 @@ def core_details(b, metrics):
         reason = b["scoring_reason"]
         if not b["counts"]:
             return "—", reason, [], " ".join(b["issues"]) or "此项不参与成绩和基线比较。"
-        groups = b["counts"][:1] if bid == "knowledge-zh" else b["counts"]
+        groups = b["counts"]
         left = [(g["group"] or CORE[bid][3], fraction(g["graded_count"], g["expected_count"]
                  if g["expected_count"] is not None else g["run_count"])) for g in groups]
         right = []
@@ -2583,11 +2639,17 @@ def core_details(b, metrics):
                     right.append((mode + " · " + goal[1], "未调用 " + goal[2]))
                 else:
                     right.append((mode + " · " + row["id"], row.get("reason") or "未通过"))
-        sizes = [metric("mode_" + mode).get("n") for mode in MODE_NAMES]
-        hint = "4 种模式，各 %d 组会话" % sizes[0] if sizes[0] and len(set(sizes)) == 1 else b["coverage"]
-        result = passed("sessions") + " 组通过"
+        result = "搜索会话通过率 %s（%s）" % (headline, passed("search_sessions"))
+        control = metric("mode_none").get("value")
+        hint = "全量挂载对照 " + passed("mode_none")
+        if control is not None:
+            hint += "（%s）" % percent(control)
+            if b["control_comparable"]:
+                hint += "，搜索分差 %s 个百分点" % signed_points(metric("search_sessions")["value"] - control, 2)
+            else:
+                hint += "，有效会话不同"
         facts = [("各模式通过会话数", left), ("未通过的会话", right or [("失败记录", "无明细")])]
-        note = "同一会话所有轮次均命中预期工具名才算通过。只检查工具名，未校验参数或候选排名。"
+        note = "主分合计关键词、向量和统一调用三种模式，分差为搜索通过率减去全量挂载通过率。每轮均命中预期工具名才通过，不校验参数或候选排名。"
     elif bid == "activationbench":
         delta, cost = b.get("pass_change_pp"), b.get("token_change_percent")
         result = "动态通过率 " + headline
@@ -2650,18 +2712,14 @@ def core_details(b, metrics):
             left.append((label, value))
         if metric("fact_correction"):
             left.append(("识别后的纠错", passed("fact_correction")))
-        retrieval = b["counts"][1]
-        right = [("已运行", fraction(retrieval["run_count"], retrieval["expected_count"]) + " 题"),
-                 ("三项均有效", number(retrieval["graded_count"])),
-                 ("上下文召回 / 忠实度", score("context_recall") + " / " + score("faithfulness")),
-                 ("答案正确性均分", score("answer_correctness"))]
-        bad = bad_shards(b)
-        result = "抗噪准确率 " + headline
-        hint = "%d / %s 个分片需补跑" % (len(bad), b["shards"].get("expected", "—")) if bad else (
-            "%s 次受控判定" % number(counts["graded"]))
-        facts = [("受控问答 · 按子集", left), ("检索问答 · RAGAS", right)]
-        note = ("需补跑 " + "、".join(x.replace("knowledge-shard-", "").replace(".zip", "") for x in bad) + "。") if bad else ""
-        note += "四项受控评测分别计分。柱图取 60% 噪声条件下的准确率，检索诊断单独统计。"
+        retrieval = [(RAGAS_LABEL[key], score(key) + " · %s 题" % number(metric(key)["n"]) if metric(key) else "—")
+                     for key in ("answer_correctness", "context_recall", "faithfulness")]
+        retrieval.append(("三项均有效", number(b["retrieval_graded"])))
+        result = "端到端答案命中率 " + headline
+        hint = "实际检索后命中 %s 题" % passed("answer_hit")
+        facts = [("检索问答 · RAGAS 辅助指标", retrieval),
+                 ("受控问答 · 已判 " + fraction(b["counts"][0]["graded_count"], 800), left)]
+        note = "实际检索后的回答须命中全部答案组，每组命中任一写法即可。空答和拒答算未命中，执行失败不计入分母。受控问答和 RAGAS 只作辅助。"
     elif bid == "memory-locomo":
         empty, n = b.get("empty_answers"), b.get("n")
         result = "官方 QA " + headline
@@ -3057,8 +3115,6 @@ def core_notes(b, result, hint, facts, note):
         pieces.append("，".join(k + " " + v for k, v in facts[0][1][1:]) + "。")
     if b["id"] == "activationbench" and facts:
         pieces.append("，".join(k + " " + v for k, v in facts[0][1][:2]) + "。")
-    if b["id"] == "knowledge-zh" and facts:
-        pieces.append("，".join(k + " " + v for k, v in facts[0][1][:4]) + "。")
     if b["id"] == "summary-lme" and facts:
         pieces.append("已判样本中，" + "，".join(k + " " + v for k, v in facts[0][1]) + " 正确。")
     return "".join(pieces) + note

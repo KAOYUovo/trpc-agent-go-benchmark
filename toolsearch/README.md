@@ -19,6 +19,8 @@
 - `embedding`：`tool_search` 用 embedding 语义检索
 - `dispatch`：模型只看到 `tool_search` + `call_tool` 两个工具
 
+九项评测报告的搜索会话通过率为 `keyword`、`embedding` 和 `dispatch` 的通过会话数之和除以有效会话数之和。每种模式下同一会话计一次，所有轮次都通过才计为通过。`none` 单列为全量挂载对照，三种搜索模式和对照组的有效会话一致时，展示搜索通过率减去全量挂载通过率的分差。
+
 ### 快速开始
 评估资产（evalset/metrics）通常只需生成一次，仓库内已放在 `data/` 下；日常跑评估直接执行即可。
 

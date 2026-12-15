@@ -327,6 +327,16 @@ def run_evaluation(
     # Step 4: Run evaluation
     print("\n5. Running evaluation...")
     eval_start = time.time()
+    if dataset_name == "rgb" and dataset.subset.startswith("zh"):
+        from score_rgb import grade
+
+        for qa, sample, row in zip(qa_items, samples, sample_debug):
+            row["rgb_id"] = qa.source_doc
+            if row.get("answer_failed"):
+                row["answer_hit"] = None
+            else:
+                row.update(grade(sample.answer, qa.answer_groups, "answer_hit"))
+
     try:
         result = evaluator.evaluate(samples)
     except Exception as e:

@@ -1,13 +1,48 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from dataset.rgb.loader import RGBDataset
+from main import run_evaluation
 from score_rgb import grade, passages, run_case, score_cases
 
 
 class RGBScoringTest(unittest.TestCase):
+    def test_retrieval_hits_use_raw_aliases_even_when_ragas_fails(self):
+        cases = [
+            {"id": i, "query": str(i), "answer": [["纽约", "NY"], "2025"]}
+            for i in range(6)
+        ]
+        with tempfile.TemporaryDirectory() as tmp, patch("main.build_run_manifest", return_value={}):
+            Path(tmp, "zh_int.json").write_text("\n".join(map(json.dumps, cases)))
+            output = Path(tmp, "knowledge.json")
+            dataset = RGBDataset(subset="zh_int", data_dir=tmp)
+            for failed in (False, True):
+                with self.subTest(ragas_failed=failed), redirect_stdout(StringIO()):
+                    kb = Mock(last_trace=None)
+                    kb.answer.side_effect = [
+                        ("n y 2025", []), ("NY", []), ("", []),
+                        ("信息不足，可能是 NY 2025", []), RuntimeError("timeout"),
+                    ]
+                    scores = {"context_recall": 0.5}
+                    evaluator = Mock(sample_scores=[scores] * 5)
+                    evaluator.evaluate.return_value = "ok"
+                    if failed:
+                        evaluator.evaluate.side_effect = RuntimeError("RAGAS failed")
+                    run_evaluation(kb, dataset, evaluator, skip_load=True, dataset_name="rgb",
+                                   qa_offset=1, output_file=output)
+                    rows = json.loads(output.read_text())["sample_debug"]
+                    self.assertEqual(kb.answer.call_count, 5)
+                    self.assertEqual(evaluator.evaluate.call_args.args[0][0].ground_truth, "纽约; 2025")
+                    self.assertEqual([r["rgb_id"] for r in rows], [f"rgb_zh_int_{i}" for i in range(1, 6)])
+                    self.assertEqual([r["answer_hit"] for r in rows], [True, False, False, False, None])
+                    self.assertEqual(rows[0]["scores"], {} if failed else scores)
+                    self.assertEqual(rows[-1]["scores"], {})
+
     def test_all_groups_and_any_alias_within_group(self):
         groups = [["NewYork", "NY"], "2025"]
         self.assertTrue(grade("NY 2025", groups, "integrate")["integrate"])

@@ -29,7 +29,7 @@ class CoreReportTests(unittest.TestCase):
                 "anthropic_skills": {"agent_execution": "completed", "agent_suite": "failed", "tool_suite": "passed"}},
             "case_outcomes": rows})
         self.write("knowledge-zh-final", {
-            "samples": 100, "controlled_runs": 101, "controlled_graded": 100,
+            "samples": 100, "errors": 1, "controlled_runs": 101, "controlled_graded": 100,
             "rgb": {"integrate": {"passed": 85, "total": 100}}, "coverage_ok": False,
             "controlled_failures": [{"id": "x", "mode": "noise", "shard": "shard-1", "error": "timeout"}]})
         self.write("memory-final", {"coverage_ok": True, "sample_ids": ["s/q"], "questions": 1,
@@ -338,19 +338,86 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(report.metric_lookup(same)["anthropic_skills.agent_pass_rate"]["delta"], 0)
         self.assertIn("anthropic_skills.history", report.analysis_evidence(same))
 
-    def test_complete_rgb_uses_named_controlled_score(self):
+    def test_toolsearch_control_does_not_move_search_score_or_history(self):
+        first = self.card()
+        source = self.read("go-benchmarks-report")
+        source["case_outcomes"]["toolsearch.mode_none"][0][-1] = False
+        source["benchmarks"]["toolsearch"]["modes"]["none"].update(passed=0, score=0)
+        self.write("go-benchmarks-report", source)
+        card = self.card(first)
+        metrics = report.metric_lookup(card)
+        score = metrics["toolsearch.search_sessions"]
+        self.assertEqual((score["n"], score["passed"], score["delta"]), (3, 3, 0))
+        self.assertEqual(metrics["toolsearch.mode_none"]["value"], 0)
+        self.assertIn("搜索分差 +100.00 个百分点", report.render_markdown(card))
+        self.assertIn("配对 3 次，新增通过 0 次，新增失败 0 次", report.analysis_evidence(card)["toolsearch.history"])
+        source["case_outcomes"]["toolsearch.mode_none"][0][0] = "other"
+        self.write("go-benchmarks-report", source)
+        self.assertNotIn("搜索分差", report.render_markdown(self.card(first)))
+        del source["case_outcomes"]["toolsearch.mode_none"]
+        del source["benchmarks"]["toolsearch"]["modes"]["none"]
+        self.write("go-benchmarks-report", source)
+        self.assertEqual(report.bench_lookup(self.card(first))["toolsearch"]["overview"]["delta"], 0)
+
+    def test_control_only_cannot_supply_a_search_score(self):
+        data = self.read("go-benchmarks-report")
+        for mode in report.SEARCH_MODES:
+            del data["case_outcomes"]["toolsearch.mode_" + mode]
+            del data["benchmarks"]["toolsearch"]["modes"][mode]
+        self.write("go-benchmarks-report", data)
+        search = report.bench_lookup(self.card())["toolsearch"]
+        self.assertIsNone(search["overview"]["value"])
+        self.assertEqual(search["reference_scores"]["toolsearch.mode_none"]["value"], 100)
+
+    def test_rgb_primary_uses_retrieved_answer_hits_independently_of_ragas_and_control(self):
+        data = self.read("knowledge-zh-final")
+        rows = [["rgb_zh_%s" % i, "", i < 469] for i in range(500)]
+        data.update(samples=500, errors=0, retrieval_graded=485, sample_ids=["noise/1"],
+                    case_outcomes={"knowledge-zh.answer_hit": rows},
+                    metrics={"answer_correctness": .413, "faithfulness": .91},
+                    metric_shards={"answer_correctness": {"s1": 250, "s2": 250}, "faithfulness": {"s1": 250, "s2": 235}})
+        self.write("knowledge-zh-final", data)
+        first = self.card()
+        rgb = report.bench_lookup(first)["knowledge-zh"]
+        self.assertEqual((rgb["scoring_status"], rgb["overview"]["display"]), ("complete", "93.80%"))
+        self.assertEqual(rgb["coverage_counts"], dict(ran=500, graded=500, planned=500))
+        self.assertEqual(rgb["retrieval_graded"], 485)
+        self.assertIn("命中 469/500", report.analysis_evidence(first)["knowledge-zh"])
+        self.assertIn("0.413", report.analysis_evidence(first)["knowledge-zh.retrieval"])
+        for text in (report.render_html(first), report.render_markdown(first)):
+            self.assertIn("端到端答案命中率 93.80%", text)
+            self.assertIn("命中 469 / 500", text)
+            self.assertIn("受控问答 · 已判 100 / 800", text)
+            self.assertNotIn("41.30%", text)
+        data.update(sample_ids=["noise/2"], controlled_graded=800, controlled_runs=800, controlled_failures=[])
+        data["metrics"] = {}
+        rows[0][2] = False
+        self.write("knowledge-zh-final", data)
+        cur = self.card(first)
+        self.assertAlmostEqual(report.bench_lookup(cur)["knowledge-zh"]["overview"]["delta"], -.2)
+        self.assertIn("配对 500 次，新增通过 0 次，新增失败 1 次", report.analysis_evidence(cur)["knowledge-zh.history"])
+        del data["case_outcomes"]
+        data["metrics"]["answer_correctness"] = .8
+        data["rgb"]["noise"] = dict(passed=300, total=300)
+        self.write("knowledge-zh-final", data)
+        self.assertIsNone(report.bench_lookup(self.card(first))["knowledge-zh"]["overview"]["value"])
+
+    def test_rgb_zero_hits_are_scored_and_failed_requests_are_excluded(self):
         self.write("knowledge-zh-final", {
-            "controlled_runs": 800, "controlled_graded": 800, "samples": 500, "retrieval_graded": 485,
-            "coverage_ok": True, "rgb": {k: {"total": n, "passed": n if k == "noise" else 0}
-                                        for k, n in [("noise", 300), ("reject", 300), ("integrate", 100),
-                                                     ("fact_detection", 100)]}})
+            "samples": 2, "errors": 1,
+            "case_outcomes": {"knowledge-zh.answer_hit": [["a", "", False], ["b", "", None]]}})
         rgb = report.bench_lookup(self.card())["knowledge-zh"]
-        self.assertEqual(rgb["overview"]["display"], "100%")
-        self.assertEqual(rgb["counts"][1]["graded_count"], 485)
+        self.assertEqual(rgb["scoring_status"], "execution_error")
+        self.assertEqual(report.annotated_score(rgb["overview"]), "0%（参考 1/500）")
+        self.assertEqual(rgb["missing_judgments"], 0)
 
     def write_partial_aggregates(self):
         self.write("knowledge-zh-final", {
             "controlled_runs": 800, "controlled_graded": 799,
+            "samples": 500, "retrieval_graded": 480, "metrics": {"answer_correctness": .43},
+            "case_outcomes": {"knowledge-zh.answer_hit": [[str(i), "", i < 450 if i < 493 else None]
+                                                           for i in range(500)]},
+            "metric_shards": {"answer_correctness": {"s1": 493}},
             "rgb": {"noise": {"passed": 250, "total": 299}, "reject": {"passed": 300, "total": 300},
                     "integrate": {"passed": 85, "total": 100}, "fact_detection": {"passed": 75, "total": 100}},
             "controlled_failures": [{"id": "x", "mode": "noise", "shard": "shard-1", "error": "rate_limited"}]})
@@ -364,7 +431,7 @@ class CoreReportTests(unittest.TestCase):
         card = self.card()
         for render in (report.render_html, report.render_markdown):
             text = render(card)
-            for expected in ("83.61%（参考 299/300）", "799 / 800", "0.375（参考 4/5）"):
+            for expected in ("91.28%（参考 493/500）", "83.61% · 250 / 299", "799 / 800", "0.375（参考 4/5）"):
                 self.assertIn(expected, text)
 
     def write_partial_verdicts(self):
@@ -384,7 +451,7 @@ class CoreReportTests(unittest.TestCase):
         self.write_partial_verdicts()
         card = self.card()
         benches = report.bench_lookup(card)
-        for bid, expected in (("toolsearch", "66.67%（参考 3/4）"), ("anthropic_skills", "0%（参考 1/2）"),
+        for bid, expected in (("toolsearch", "50.00%（参考 2/3）"), ("anthropic_skills", "0%（参考 1/2）"),
                               ("gaia", "50.00%（参考 2/3）")):
             self.assertEqual(report.annotated_score(benches[bid]["overview"]), expected)
             self.assertNotIn(benches[bid]["primary_metric"], report.metric_lookup(card))
@@ -524,21 +591,27 @@ class CoreReportTests(unittest.TestCase):
         self.write_partial_verdicts()
         first = self.card()
         card = self.card(first)
-        for bid, n in (("toolsearch", 3), ("anthropic_skills", 1), ("gaia", 2)):
+        for bid, n in (("toolsearch", 2), ("anthropic_skills", 1), ("gaia", 2)):
             b = report.bench_lookup(card)[bid]
             self.assertEqual(b["reference_history"]["matched"], n)
             self.assertEqual(b["overview"]["delta"], 0)
         self.meta["model"] = "other"
         self.assertNotIn("gaia.history", report.analysis_evidence(self.card(first)))
 
-    def test_partial_rgb_and_locomo_allow_aggregate_history_with_same_sample_ids(self):
+    def test_partial_rgb_pairs_valid_answers_while_locomo_compares_aggregates(self):
         self.write_partial_aggregates()
         first = self.card()
+        data = self.read("knowledge-zh-final")
+        rows = data["case_outcomes"]["knowledge-zh.answer_hit"]
+        rows[0][2], rows[-1][2] = None, False
+        self.write("knowledge-zh-final", data)
         current = self.card(first)
-        for bid, n in (("knowledge-zh", 299), ("memory-locomo", 4)):
-            b = report.bench_lookup(current)[bid]
-            self.assertEqual((b["reference_history"]["n"], b["overview"]["delta"]), (n, 0))
-            self.assertIn("汇总对比", report.analysis_evidence(current)[bid + ".history"])
+        rgb = report.bench_lookup(current)["knowledge-zh"]
+        self.assertEqual((rgb["reference_history"]["matched"], rgb["overview"]["delta"]), (492, 0))
+        self.assertIn("共同有效 492 条", report.analysis_evidence(current)["knowledge-zh.history"])
+        memory = report.bench_lookup(current)["memory-locomo"]
+        self.assertEqual((memory["reference_history"]["n"], memory["overview"]["delta"]), (4, 0))
+        self.assertIn("汇总对比", report.analysis_evidence(current)["memory-locomo.history"])
         report.bench_lookup(first)["memory-locomo"]["sample_ids"] = ["other"]
         self.assertNotIn("memory-locomo.history", report.analysis_evidence(self.card(first)))
 

@@ -29,6 +29,7 @@ import json
 import os
 import shutil
 import sys
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -47,6 +48,13 @@ _AVAILABLE_SUBSETS = {
     "en_fact": "en_fact.json",
     "zh_fact": "zh_fact.json",
 }
+
+
+@dataclass
+class RGBQAItem(QAItem):
+    """Preserve all aliases for RGB matching alongside the flattened RAGAS answer."""
+
+    answer_groups: Union[str, List[Union[str, List[str]]]]
 
 
 def _flatten_answer(answer: Any) -> str:
@@ -227,9 +235,10 @@ class RGBDataset(BaseDataset):
             context = "\n\n".join(positives)
 
             items.append(
-                QAItem(
+                RGBQAItem(
                     question=query,
                     answer=answer,
+                    answer_groups=inst["answer"],
                     context=context,
                     source_doc=f"rgb_{self.subset}_{inst.get('id', 'unknown')}",
                 )
