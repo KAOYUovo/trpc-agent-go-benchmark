@@ -218,16 +218,16 @@ class CoreReportTests(unittest.TestCase):
                 self.assertIn("规则总结", text)
                 self.assertIn("动态激活比静态挂载", text)
 
-    def test_only_comparable_complete_results_get_previous_bars(self):
+    def test_history_includes_partial_scores_and_keeps_identity_checks(self):
         self.lme(True)
         first = self.card()
         self.gaia(passed=True)
         card = self.card(first)
-        self.assertEqual(card["conclusions"]["comparable"], 6)
+        self.assertEqual(card["conclusions"]["comparable"], 7)
         self.assertEqual(card["conclusions"]["improvements"], ["gaia.accuracy"])
         self.assertIn("0% → 100%", card["conclusions"]["verdict"])
         self.assertIn("基线 #1", report.render_markdown(card))
-        self.assertEqual(report.render_html(card).count('class="column prior"'), 6)
+        self.assertEqual(report.render_html(card).count('class="column prior"'), 7)
         self.gaia("different", True)
         self.lme(True, 10)
         first["benchmarks"][4]["sample_ids"] = ["other"]
@@ -245,7 +245,7 @@ class CoreReportTests(unittest.TestCase):
         self.write("go-benchmarks-report", data)
         card = self.card(first)
         c = card["conclusions"]
-        self.assertIn("与基线 #1 相比，5 项主指标可比，1 项提升、1 项下降、3 项持平", c["verdict"])
+        self.assertIn("与基线 #1 相比，7 项主指标可比，1 项提升、1 项下降、5 项持平", c["verdict"])
         self.assertIn("下降最多的是 GAIA", c["verdict"])
         self.assertIn("提升最多的是 Anthropic Skills", c["verdict"])
         self.assertIn("GAIA", c["lines"][-1])
@@ -254,7 +254,7 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(ai["regression_sources"], ["gaia.history"])
         self.assertIn("新增通过 0 次，新增失败 1 次", ai["evidence"]["gaia.history"])
         self.assertIn("新增通过 1 次，新增失败 0 次", ai["evidence"]["anthropic_skills.history"])
-        self.assertNotIn("summary-lme.history", ai["evidence"])
+        self.assertIn("汇总对比", ai["evidence"]["summary-lme.history"])
         report.validate_analysis({
             "benefits": [{"title": "技能任务通过率提高", "analysis": "较历史基线新增通过任务。",
                           "evidence": ["anthropic_skills.history"]}],
@@ -348,7 +348,7 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(rgb["overview"]["display"], "100%")
         self.assertEqual(rgb["counts"][1]["graded_count"], 485)
 
-    def test_reference_uses_each_metrics_own_denominator(self):
+    def write_partial_aggregates(self):
         self.write("knowledge-zh-final", {
             "controlled_runs": 800, "controlled_graded": 799,
             "rgb": {"noise": {"passed": 250, "total": 299}, "reject": {"passed": 300, "total": 300},
@@ -358,13 +358,16 @@ class CoreReportTests(unittest.TestCase):
             "questions": 5, "graded_questions": 4, "expected_questions": 5, "execution_errors": 1,
             "by_category": {"single-hop": {"count": 3, "official_score": .5},
                             "adversarial": {"count": 1, "official_score": 0}}})
+
+    def test_reference_uses_each_metrics_own_denominator(self):
+        self.write_partial_aggregates()
         card = self.card()
         for render in (report.render_html, report.render_markdown):
             text = render(card)
             for expected in ("83.61%（参考 299/300）", "799 / 800", "0.375（参考 4/5）"):
                 self.assertIn(expected, text)
 
-    def test_partial_verdict_rates_keep_wrong_answers_and_exclude_execution_errors(self):
+    def write_partial_verdicts(self):
         data = self.read("go-benchmarks-report")
         data["benchmarks"]["toolsearch"]["modes"]["keyword"].update(execution_errors=1, score=None)
         data["case_outcomes"]["toolsearch.mode_keyword"][0][2] = None
@@ -376,6 +379,9 @@ class CoreReportTests(unittest.TestCase):
                             "execution_errors": 1, "timed_out": 1,
                             "case_outcomes": {"gaia.accuracy": [
                                 ["ok", "1", True], ["timeout", "1", False], ["error", "1", None]]}})
+
+    def test_partial_verdict_rates_keep_wrong_answers_and_exclude_execution_errors(self):
+        self.write_partial_verdicts()
         card = self.card()
         benches = report.bench_lookup(card)
         for bid, expected in (("toolsearch", "66.67%（参考 3/4）"), ("anthropic_skills", "0%（参考 1/2）"),
@@ -383,7 +389,7 @@ class CoreReportTests(unittest.TestCase):
             self.assertEqual(report.annotated_score(benches[bid]["overview"]), expected)
             self.assertNotIn(benches[bid]["primary_metric"], report.metric_lookup(card))
 
-    def test_aggregation_requires_all_126_matching_skillcraft_pairs(self):
+    def test_skillcraft_compares_evolution_verdicts_even_with_incomplete_arm_pairs(self):
         original = self.full_skillcraft()
         good = self.card()
         self.assertAlmostEqual(report.bench_lookup(good)["skillcraft"]["overview"]["value"], 100 / 126)
@@ -402,11 +408,13 @@ class CoreReportTests(unittest.TestCase):
                 self.assertEqual(sk["coverage_counts"]["planned"], 252)
                 self.assertAlmostEqual(sk["overview"]["value"], 100 / n)
                 self.assertEqual((sk["overview"]["graded"], sk["overview"]["planned"]), (n, 126))
-                self.assertIsNone(sk["overview"]["previous"])
+                self.assertAlmostEqual(sk["overview"]["previous"], 100 / n)
+                self.assertEqual(sk["reference_history"]["matched"], n)
+                self.assertEqual(sk["overview"]["delta"], 0)
                 self.assertNotIn("skillcraft.evolution_pass", report.metric_lookup(card))
                 self.assertNotIn("skillcraft.pairs", report.analysis_evidence(card))
 
-    def test_activation_reference_excludes_throttling_and_never_becomes_a_baseline(self):
+    def test_activation_reference_compares_overlapping_verdicts_only(self):
         old = self.card()
         data = self.read("go-benchmarks-report")
         data["benchmarks"]["activationbench"].update(tasks=90, execution_errors=141, rate_limited=141,
@@ -434,7 +442,105 @@ class CoreReportTests(unittest.TestCase):
             for row in data["case_outcomes"]["activationbench." + arm]:
                 row[2] = True
         self.write("go-benchmarks-report", data)
-        self.assertIsNone(report.bench_lookup(self.card(card))["activationbench"]["overview"]["previous"])
+        new = self.card(card)
+        history = report.bench_lookup(new)["activationbench"]["reference_history"]
+        self.assertEqual((history["matched"], history["prev_n"], history["n"]), (4, 4, 90))
+        self.assertEqual((history["prev"], history["value"], history["delta"]), (100, 100, 0))
+        self.assertIn("共同有效 4 条", report.analysis_evidence(new)["activationbench.history"])
+
+    def test_one_throttled_case_does_not_hide_history_or_change_the_next_baseline(self):
+        data = self.read("go-benchmarks-report")
+        ab = data["benchmarks"]["activationbench"]
+        ab.update(tasks=3, dynamic_pass_rate=1/3, execution_errors=1, rate_limited=1)
+        data["case_outcomes"]["activationbench.static"] = [[str(i), "1", True] for i in range(3)]
+        rows = [["0", "1", True], ["1", "1", False], ["2", "1", None]]
+        data["case_outcomes"]["activationbench.dynamic"] = rows
+        self.write("go-benchmarks-report", data)
+        first = self.card()
+        rows[1][2], rows[2][2] = True, False
+        ab.update(dynamic_pass_rate=2/3, execution_errors=0, rate_limited=0)
+        self.write("go-benchmarks-report", data)
+        second = self.card(first)
+        view = report.bench_lookup(second)["activationbench"]["overview"]
+        self.assertEqual((view["previous"], view["value"], view["delta"]), (50, 100, 50))
+        self.assertAlmostEqual(view["raw_value"], 200/3)
+        for render in (report.render_html, report.render_markdown):
+            text = render(second)
+            self.assertIn("共同有效 2 条", text)
+            self.assertIn("66.67%", text)
+        third = self.card(second)
+        self.assertAlmostEqual(report.bench_lookup(third)["activationbench"]["overview"]["previous"], 200/3)
+
+    def test_partial_retail_pass_hat_weights_tasks_not_simulations(self):
+        data = self.read("tau-final")
+        rows = [["a", "trial 0", True], ["a", "trial 1", True],
+                ["b", "trial 0", False], ["b", "trial 1", None]]
+        data.update(case_outcomes={"tau-retail.pass_hat_1": rows}, pass_hat_ks={"1": .5})
+        self.write("tau-final", data)
+        first = self.card()
+        rows[1][2] = False
+        data["pass_hat_ks"]["1"] = .25
+        self.write("tau-final", data)
+        current = self.card(first)
+        history = report.bench_lookup(current)["tau-retail"]["reference_history"]
+        self.assertEqual((history["prev"], history["value"], history["matched"]), (.5, .25, 3))
+        self.assertIn("按 2 个任务等权平均", history["basis"])
+        self.assertIn("-25.00 个百分点", report.render_markdown(current))
+        self.assertIn("tau-retail.history", report.analysis_input(current)["regression_sources"])
+        self.meta["tau2_commit"] = "another"
+        self.assertIsNone(report.bench_lookup(self.card(first))["tau-retail"]["overview"]["previous"])
+
+    def test_aggregate_history_uses_valid_counts_and_honors_metric_settings(self):
+        self.lme(True)
+        first = self.card()
+        self.lme(False)
+        current = self.card(first)
+        history = report.bench_lookup(current)["summary-lme"]["reference_history"]
+        self.assertEqual((history["prev_n"], history["n"], history["delta"]), (2, 1, 50))
+        self.assertIn("汇总对比", report.render_html(current))
+        self.lme(False, 128)
+        self.assertIsNone(report.bench_lookup(self.card(first))["summary-lme"]["overview"]["previous"])
+
+    def test_different_ungraded_cases_do_not_become_improvements_or_regressions(self):
+        data = self.full_skillcraft()
+        rows = data["case_outcomes"]["skillcraft.evolution_pass"]
+        rows[1][2] = None
+        data["arm_counts"]["evolution"].update(graded_tasks=125, ungraded_tasks=1)
+        self.write("skillcraft-final", data)
+        first = self.card()
+        rows[0][2], rows[1][2] = None, True
+        self.write("skillcraft-final", data)
+        card = self.card(first)
+        sk = report.bench_lookup(card)["skillcraft"]
+        self.assertEqual(sk["reference_history"]["matched"], 124)
+        self.assertAlmostEqual(sk["overview"]["raw_value"], 100 / 125)
+        self.assertEqual((sk["overview"]["previous"], sk["overview"]["value"], sk["overview"]["delta"]), (0, 0, 0))
+        group = card["case_comparison"]["groups"]["skillcraft.evolution_pass"]
+        self.assertEqual((group["new_pass"], group["new_fail"]), ([], []))
+        self.meta["skillcraft_commit"] = "changed"
+        self.assertIsNone(report.bench_lookup(self.card(first))["skillcraft"]["overview"]["previous"])
+
+    def test_partial_go_and_gaia_use_their_primary_case_series(self):
+        self.write_partial_verdicts()
+        first = self.card()
+        card = self.card(first)
+        for bid, n in (("toolsearch", 3), ("anthropic_skills", 1), ("gaia", 2)):
+            b = report.bench_lookup(card)[bid]
+            self.assertEqual(b["reference_history"]["matched"], n)
+            self.assertEqual(b["overview"]["delta"], 0)
+        self.meta["model"] = "other"
+        self.assertNotIn("gaia.history", report.analysis_evidence(self.card(first)))
+
+    def test_partial_rgb_and_locomo_allow_aggregate_history_with_same_sample_ids(self):
+        self.write_partial_aggregates()
+        first = self.card()
+        current = self.card(first)
+        for bid, n in (("knowledge-zh", 299), ("memory-locomo", 4)):
+            b = report.bench_lookup(current)[bid]
+            self.assertEqual((b["reference_history"]["n"], b["overview"]["delta"]), (n, 0))
+            self.assertIn("汇总对比", report.analysis_evidence(current)[bid + ".history"])
+        report.bench_lookup(first)["memory-locomo"]["sample_ids"] = ["other"]
+        self.assertNotIn("memory-locomo.history", report.analysis_evidence(self.card(first)))
 
     def test_activation_without_any_verdict_stays_in_details(self):
         old = self.card()

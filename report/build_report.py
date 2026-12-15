@@ -746,6 +746,18 @@ def compare_cases(current, previous, meta):
             "new_pass": [k for k in pairs if not old[k] and new[k]],
             "new_fail": [k for k in pairs if old[k] and not new[k]],
         }
+        if meta.get("suite") == "core-9" and pairs:
+            group = groups[metric]
+            for name, rows in (("baseline", old), ("current", new)):
+                group[name + "_graded"] = sum(v is not None for v in rows.values())
+                group[name + "_passed"] = sum(rows[k] for k in pairs)
+                if metric == "tau-retail.pass_hat_1":
+                    # Pass^1 gives every task equal weight, even with different trial counts.
+                    tasks = {}
+                    for k in pairs:
+                        tasks.setdefault(k[0], []).append(rows[k])
+                    group["tasks"] = len(tasks)
+                    group[name + "_pass_hat_1"] = math.fsum(sum(v) / len(v) for v in tasks.values()) / len(tasks)
     return {"status": "compared", "groups": groups}
 
 
@@ -799,7 +811,7 @@ def coverage_mismatch(metric, old, bench, prev_bench, case_groups):
     return n is not None and prior_n is not None and n != prior_n
 
 
-def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_run):
+def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_run, *, reference=False):
     if run.get("model") != prior_run.get("model"):
         return "模型不同"
     if bench.get("sample_ids") != prev_bench.get("sample_ids"):
@@ -807,7 +819,7 @@ def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_ru
     if any(bench.get(k) != prev_bench.get(k) for k in ("scorer", "judge_max_tokens", "answer_max_tokens")):
         return "指标口径不同"
     if bench.get("primary_metric"):
-        if bench.get("scoring_status") != "complete" or prev_bench.get("scoring_status") != "complete":
+        if not reference and (bench.get("scoring_status") != "complete" or prev_bench.get("scoring_status") != "complete"):
             return "评分不完整"
         if bench["primary_metric"] != prev_bench.get("primary_metric"):
             return "指标口径不同"
@@ -817,7 +829,7 @@ def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_ru
                      "toolsearch": ("embedding_model", "embedding_dimensions")}
         if any(run.get(k) != prior_run.get(k) for k in revisions.get(bench["id"], ())):
             return "数据版本或配置不同"
-        if any(case_groups.get(k, {}).get("status") != "compared"
+        if not reference and any(case_groups.get(k, {}).get("status") != "compared"
                for k in case_series_for_score(metric["id"]) if k in CASE_SERIES):
             return "缺少可配对的用例"
     for key in case_series_for_score(metric["id"]):
@@ -827,7 +839,7 @@ def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_ru
             return "数据版本不同或未知"
     if any(old.get(k, metric.get(k)) != metric.get(k) for k in ("kind", "scale", "unit", "higher_is_better")):
         return "指标口径不同"
-    if coverage_mismatch(metric, old, bench, prev_bench, case_groups):
+    if not reference and coverage_mismatch(metric, old, bench, prev_bench, case_groups):
         return "覆盖不同"
     return None
 
@@ -839,7 +851,12 @@ def benchmark_change(bench, metrics, previous_run):
     primary = [metrics.get(key, {}) for key in keys]
     reason = None
     delta = None
-    if bench["status"] in ("missing", "failed"):
+    if bench.get("reference_history"):
+        m = bench["reference_history"]
+        delta = round(100 * m["delta"] / m["scale"], 10)
+    elif bench.get("history_reason"):
+        reason = bench["history_reason"]
+    elif bench["status"] in ("missing", "failed"):
         reason = "本次缺失" if bench["status"] == "missing" else "本次执行失败"
     elif previous_run is None:
         reason = "无基线"
@@ -966,7 +983,7 @@ def evaluation_status(b, complete):
 
 
 def reference_scores(b, metrics, cases):
-    """Keep partial measurements separate from the metrics used for comparisons."""
+    """Keep each run's valid scores independent of its historical comparison."""
     bid = b["id"]
     if not b["counts"]:
         return {}
@@ -1086,7 +1103,48 @@ def chart_value(metric, field="value"):
     return percent(v * 100 / metric["scale"])
 
 
-def core_overview(card):
+def reference_history(b, prior, score, old, groups, run, prior_run):
+    """Compare primary scores on common verdicts, keeping the native run scores intact."""
+    key = b["primary_metric"]
+    if not score or not old or score.get("value") is None or old.get("value") is None:
+        return None
+    metric = dict(id=key, bench=b["id"], kind="score", label=CORE[b["id"]][2],
+                  scale=score["scale"], unit=score["unit"], higher_is_better=True)
+    reason = comparison_reason(metric, old, b, prior, groups, run, prior_run, reference=True)
+    if reason:
+        b["history_reason"] = reason
+        return None
+    n, prev_n = score.get("n"), old.get("n")
+    keys = [k for k in case_series_for_score(key) if k in CASE_SERIES]
+    if keys:
+        rows = [groups[k] for k in keys if groups.get(k, {}).get("matched")]
+        matched = sum(g["matched"] for g in rows)
+        if not matched:
+            b["history_reason"] = "没有两次均有效的同一用例"
+            return None
+        if key == "tau-retail.pass_hat_1":
+            before, current = rows[0]["baseline_pass_hat_1"], rows[0]["current_pass_hat_1"]
+            basis = "同题同轮 %d 次，按 %d 个任务等权平均" % (matched, rows[0]["tasks"])
+        else:
+            before = 100 * sum(g["baseline_passed"] for g in rows) / matched
+            current = 100 * sum(g["current_passed"] for g in rows) / matched
+            basis = "共同有效 %d 条" % matched
+        if len(keys) == 1:
+            n, prev_n = rows[0]["current_graded"], rows[0]["baseline_graded"]
+        metric["matched"] = matched
+    else:
+        # RGB, LoCoMo and LongMemEval store aggregates, not per-question scores.
+        if not n or not prev_n:
+            return None
+        before, current = old["value"], score["value"]
+        basis = "汇总对比，未逐题配对"
+    if prev_n != n or n != metric.get("matched"):
+        basis += "，基线有效 %s 条，本次有效 %s 条" % (number(prev_n), number(n))
+    metric.update(prev=before, value=current, delta=current - before, n=n, prev_n=prev_n, basis=basis)
+    return metric
+
+
+def core_overview(card, prev_benches, prev_metrics):
     metrics = metric_lookup(card)
     for b in card["benchmarks"]:
         m = b.get("reference_scores", metrics).get(b["primary_metric"], {})
@@ -1114,6 +1172,16 @@ def core_overview(card):
             if b["id"] == "activationbench":
                 b["overview"]["label"] = "动态通过率"
             b["overview"].update(graded=graded, planned=planned)
+        prior = prev_benches.get(b["id"])
+        if prior and (reference or prior.get("scoring_status") != "complete"):
+            old = prior.get("reference_scores", prev_metrics).get(b["primary_metric"])
+            history = reference_history(b, prior, m, old, card["case_comparison"]["groups"],
+                                        card["run"], card["previous_run"])
+            if history:
+                b["reference_history"] = history
+                view = b["overview"]
+                view.update(raw_value=score, raw_display=view["display"], value=history["value"],
+                            display=chart_value(history), previous=history["prev"], delta=history["delta"])
     benches = bench_lookup(card)
     ab, sk = benches["activationbench"], benches["skillcraft"]
 
@@ -1139,7 +1207,8 @@ def core_conclusions(card):
     metrics = metric_lookup(card)
     counts = {k: sum(b["scoring_status"] == k for b in benches.values()) for k in SCORING}
     previous = card.get("previous_run")
-    comparable = [metrics[b["primary_metric"]] for b in benches.values() if b["overview"]["delta"] is not None]
+    comparable = [b.get("reference_history") or metrics[b["primary_metric"]]
+                  for b in benches.values() if b["overview"]["delta"] is not None]
 
     def points(m):
         return m["delta"] * 100 / m["scale"]
@@ -1152,6 +1221,9 @@ def core_conclusions(card):
     if comparable:
         verdict = "与基线 #%s 相比，%d 项主指标可比，%d 项提升、%d 项下降、%d 项持平。" % (
             previous.get("build_num") or "—", len(comparable), len(up), len(down), len(comparable) - len(up) - len(down))
+        partial = sum("reference_history" in b for b in benches.values())
+        if partial:
+            verdict += "其中 %d 项基线或本次评分不完整，分差供参考。" % partial
         for group, label in ((down, "下降最多"), (up, "提升最多")):
             if group:
                 m = group[0]
@@ -1246,7 +1318,11 @@ def analysis_evidence(card):
     facts = {}
     benches, metrics = bench_lookup(card), metric_lookup(card)
     for bid, b in benches.items():
-        # Partial scores and infrastructure diagnostics belong in the detail rows.
+        if b.get("reference_history"):
+            m = b["reference_history"]
+            facts[bid + ".history"] = "%s · %s · 参考对比，基线 %s → 本次 %s（%s），%s" % (
+                b["label"], m["label"], chart_value(m, "prev"), chart_value(m), metric_change(m), m["basis"])
+            continue
         if b["scoring_status"] != "complete":
             continue
         view, n = b["overview"], b["coverage_counts"]
@@ -1276,7 +1352,8 @@ def analysis_evidence(card):
     ab = benches["activationbench"]
     if ab.get("token_change_percent") is not None:
         facts["activationbench.compare"] = "静态挂载 → 动态激活 · 通过率 %s → %s，Token %+.2f%%" % (
-            percent(metrics["activationbench.static"]["value"]), ab["overview"]["display"], ab["token_change_percent"])
+            percent(metrics["activationbench.static"]["value"]), percent(metrics["activationbench.dynamic"]["value"]),
+            ab["token_change_percent"])
     skills = benches["anthropic_skills"]
     groups = []
     for key, label in (("doc", "文档读取"), ("extra", "资料选择"), ("composed", "多技能组合")):
@@ -1348,6 +1425,7 @@ benefits 写同口径历史提升，再写同一次评测可确认的功能收�
 concerns 先写相对历史基线的下降，再写同次对照中的质量和用量取舍、失分较集中的具体用例组。
 actions 只建议复查上述表现对应的样本、工具调用、产物或对照记录。P0 只用于 regression_sources 中的历史回退，其余用 P1。
 有历史对比时优先引用 .history，指出主指标和逐题得失。持平时不编造变化。
+引用参考对比时注明是共同有效样本或汇总结果的变化，不能推断全部任务的表现。
 没有历史对比时只描述本批对照或当前表现，不推断版本进退。静态与动态、基线组与进化组、摘要的不同模式均属同次对照。
 比较动态激活或技能进化时，同时说明通过情况和 Token 用量。LongMemEval 各模式只使用“准确率”，不称通过率。
 基础设施、限流、补跑、缺判、评分覆盖已有独立明细，不写入结论和行动。不把观察到的差异归因于未核实的框架改动。
@@ -1537,14 +1615,14 @@ def build_scorecard(results_dir, previous, meta, threshold):
     if core:
         card["core"] = True
         card["benchmarks"] = [by_bench[k] for k in CORE]
-        comparable = {m["bench"] for m in c.metrics if m["headline"] and m["delta"] is not None}
-        case_comparison["groups"] = {key: g for key, g in case_comparison["groups"].items()
-                                     if key.split(".")[0] in comparable}
     card["case_outcomes"] = c.case_outcomes
     card["case_comparison"] = case_comparison
-    card["dimensions"] = dimension_changes(card)
     if core:
-        core_overview(card)
+        core_overview(card, prev_benches, prev_metrics)
+        comparable = {b["id"] for b in card["benchmarks"] if b["overview"]["delta"] is not None}
+        case_comparison["groups"] = {key: g for key, g in case_comparison["groups"].items()
+                                     if key.split(".")[0] in comparable}
+    card["dimensions"] = dimension_changes(card)
     card["conclusions"] = conclusions(card)
     return card
 
@@ -2104,7 +2182,10 @@ def case_details(key, group):
          (esc(key), mode, group["matched"], group["excluded"])]
     passed, failed = group["new_pass"], group["new_fail"]
     if group["matched"]:
-        delta = 100.0 * (len(passed) - len(failed)) / group["matched"]
+        if "current_pass_hat_1" in group:
+            delta = 100 * (group["current_pass_hat_1"] - group["baseline_pass_hat_1"])
+        else:
+            delta = 100.0 * (len(passed) - len(failed)) / group["matched"]
         reading = signed_points(delta)
         p.append(' · 共同样本通过率变化 <span class="%s">%s 个百分点</span>' % (change_color(reading), reading))
     for title, pairs in (("新增通过（失败 → 通过）", passed), ("新增失败（通过 → 失败）", failed)):
@@ -2163,6 +2244,8 @@ def benchmark_detail(card, row, bench, metrics):
         notes.append("未纳入维度比较：" + row["reason"])
     p.extend('<p class="note">%s</p>' % esc(item) for item in notes if item)
     ms = [m for m in metrics if card.get("core") or m["kind"] != "efficiency"]
+    if bench.get("reference_history"):
+        ms = [bench["reference_history"]] + [m for m in ms if m["id"] != bench["primary_metric"]]
     if ms:
         if card.get("previous_run"):
             p.append('<p class="note">灰柱为可比基线，蓝柱为本次。每行使用该指标自身的量程。</p>')
@@ -2406,10 +2489,20 @@ def annotated_score(view):
     return view["display"]
 
 
+def history_note(b):
+    m = b.get("reference_history")
+    if m:
+        return "参考对比 · %s。基线 %s → 本次 %s，变化 %s。" % (
+            m["basis"], chart_value(m, "prev"), chart_value(m), metric_change(m))
+    if b.get("history_reason"):
+        return "历史对比已跳过，%s。" % b["history_reason"]
+    return ""
+
+
 def core_details(b, metrics):
     """A single set of plain-text facts for HTML and Markdown."""
     bid = b["id"]
-    headline = b["overview"]["display"]
+    headline = b["overview"].get("raw_display", b["overview"]["display"])
     counts = b["coverage_counts"]
     if b["scoring_status"] != "complete":
         reason = b["scoring_reason"]
@@ -2461,10 +2554,10 @@ def core_details(b, metrics):
         if right:
             facts.append(("异常与判定", right))
         view = b["overview"]
-        result = view["label"] + " " + annotated_score(view) if view["is_reference"] else "—"
+        result = view["label"] + " " + annotated_score(dict(view, display=headline)) if view["is_reference"] else "—"
         if references and not view["is_reference"]:
             reason += "，%s暂无判定，分项见明细" % view["label"]
-        note = "参考分不与历史基线比较。" if references else "主指标暂无有效判定。"
+        note = history_note(b) or ("参考分仅统计有效判定。" if view["is_reference"] else "主指标暂无有效判定。")
         if b.get("extraction_errors"):
             note += "记忆提取按后台任务计数，无法直接换算为受影响的题数。"
         return result, reason, facts, note
@@ -2655,7 +2748,7 @@ def core_details(b, metrics):
         note = b["note"] + "已判失败的超时题保留在分母中。"
         if b["n"]:
             note += "每题影响本子集准确率 %.2f 个百分点。" % (100 / b["n"])
-    return result, hint, facts, note
+    return result, hint, facts, history_note(b) + note
 
 
 CORE_CSS = """
@@ -2944,6 +3037,14 @@ def report_time(run):
 def core_notes(b, result, hint, facts, note):
     """Concise, accessible chart readout including the actual denominator."""
     counts = b["coverage_counts"]
+    if b.get("reference_history"):
+        view = b["overview"]
+        text = history_note(b)
+        if view["raw_display"] != view["display"]:
+            text += "本次全部有效样本的%s为 %s。" % (view["label"], view["raw_display"])
+        if b.get("scoring_reason"):
+            text += b["scoring_reason"] + "。"
+        return text
     if b["scoring_status"] != "complete":
         coverage = "整项有效评分 %s。" % fraction(counts["graded"], counts["planned"]) if b["counts"] else ""
         return (result + "。" if result != "—" else "") + coverage + hint + "。" + note
@@ -2970,9 +3071,9 @@ def core_chart(card, summaries):
     if any(b["overview"]["previous"] is not None for b in card["benchmarks"]):
         parts.append('<span><i class="prior"></i>历史基线</span>')
     parts.append('<span><i></i>评分完整</span>')
-    has_reference = any(b["overview"]["is_reference"] for b in card["benchmarks"])
+    has_reference = any(b["overview"]["is_reference"] or b.get("reference_history") for b in card["benchmarks"])
     if has_reference:
-        parts.append('<span><i class="reference"></i>参考分 · 主指标有效数 / 计划数</span>')
+        parts.append('<span><i class="reference"></i>参考分或参考对比</span>')
     parts.append('</div></div>'
                  '<div class="plot" role="group" aria-label="选择任意一项查看样本数和统计口径">'
                  '<div class="scale" aria-hidden="true">')
@@ -2983,16 +3084,20 @@ def core_chart(card, summaries):
         bid, view = b["id"], b["overview"]
         short, label = CORE[bid][1:3]
         note = core_notes(b, *summaries[bid])
-        metric = metrics.get(b["primary_metric"], {})
+        metric = b.get("reference_history") or metrics.get(b["primary_metric"], {})
         compare = view["previous"] is not None
-        if compare:
+        if compare and not b.get("reference_history"):
             note = "基线 %s → 本次 %s，变化 %s。%s" % (
                 chart_value(metric, "prev"), view["display"], metric_change(metric), note)
-        elif card.get("previous_run") and metric.get("comparison_reason"):
+        elif card.get("previous_run") and metric.get("comparison_reason") and not b.get("history_reason"):
             note += "历史对比已跳过，%s。" % metric["comparison_reason"]
         state = "full" if view["value"] is not None else "miss " + b["scoring_status"]
         tag = ""
-        if view["is_reference"]:
+        if b.get("reference_history"):
+            state = "reference"
+            basis = "同题 %d 条" % metric["matched"] if metric.get("matched") else "汇总对比"
+            tag = '<small class="ref-tag">%s</small>' % basis
+        elif view["is_reference"]:
             state = "reference"
             tag = '<small class="ref-tag">%s</small>' % esc(reference_tag(view))
         height = view["value"] * 100 / view["scale"] if view["value"] is not None else 0
@@ -3007,7 +3112,11 @@ def core_chart(card, summaries):
             parts.append('<span class="column current"></span>')
         parts.append('<span class="point">%s</span></span><span class="bar-label">%s<small>%s</small>%s</span></button>' %
                      (esc(view["display"] if view["value"] is not None else SCORING[b["scoring_status"]]), short, label, tag))
-    guide = "参考分只统计有效判定，不与历史基线比较。点击柱子查看异常原因。" if has_reference else "选择柱子可查看样本数。"
+    guide = "选择柱子可查看样本数。"
+    if any(b.get("reference_history") for b in card["benchmarks"]):
+        guide = "同题对比只算两次都有效的样本，汇总对比按各次有效样本计算。点击查看分差和样本数。"
+    elif has_reference:
+        guide = "参考分只统计有效判定，点击查看样本数和异常原因。"
     parts.append('</div><div class="readout" aria-live="polite" aria-atomic="true"><strong>读图</strong>'
                  '<span>柱顶保留原始单位，LoCoMo 满分为 1。%s</span></div></section>' % guide)
     return "".join(parts)
@@ -3173,15 +3282,21 @@ def render_core_markdown(card):
 
     overview = []
     for b in card["benchmarks"]:
-        m = metrics.get(b["primary_metric"], {})
+        m = b.get("reference_history") or metrics.get(b["primary_metric"], {})
         counts, view = b["coverage_counts"], b["overview"]
         before, delta = "—", "—"
         if view["previous"] is not None:
             before, delta = chart_value(m, "prev"), metric_change(m)
+        label, shown = view["label"], annotated_score(view)
+        if b.get("reference_history"):
+            label += "（同题 %d 条）" % m["matched"] if m.get("matched") else "（汇总对比）"
+            shown = view["display"]
         overview.append((b["label"], SCORING[b["scoring_status"]], fraction(counts["graded"], counts["planned"]),
-                         view["label"], annotated_score(view), before, delta))
+                         label, shown, before, delta))
     table(("Benchmark", "评分状态", "有效评分 / 计划", "代表指标", "本次", "基线", "变化"), overview)
-    if any(b["overview"]["is_reference"] for b in card["benchmarks"]):
+    if any(b.get("reference_history") for b in card["benchmarks"]):
+        lines.extend(["同题对比只统计两次都有判定的样本。汇总对比使用各次有效样本。各项明细保留本次独立成绩。", ""])
+    elif any(b["overview"]["is_reference"] for b in card["benchmarks"]):
         lines.extend(["参考分旁标注主指标的有效数 / 计划数，表中「有效评分 / 计划」统计整套评测。", ""])
     for b in card["benchmarks"]:
         result, hint, facts, note = core_details(b, metrics)
