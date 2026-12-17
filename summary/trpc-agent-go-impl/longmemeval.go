@@ -56,6 +56,10 @@ Rules:
 - If tools are available and important details may be hidden by session summary, inspect historical events before answering.
 - Do not fabricate information not present in the history.`
 
+const lmeAnswerInstruction = `For factual questions, return only the requested fact, including any necessary units.
+Do not repeat the question, explain your answer, or provide additional background.
+If the information is unavailable, state that briefly.`
+
 const lmeOnDemandInstruction = `When session tools are available, treat this as a memory recall task.
 
 Required behavior:
@@ -432,7 +436,8 @@ func (b *LongMemEvalBenchmark) runLMEMode(
 	defer r.Close()
 
 	queryStart := time.Now()
-	evtCh, err := r.Run(ctx, userID, sessionID, model.NewUserMessage(inst.Question))
+	question := model.NewUserMessage(inst.Question + "\n\n" + lmeAnswerInstruction)
+	evtCh, err := r.Run(ctx, userID, sessionID, question)
 	if err != nil {
 		return &LMEModeResult{
 			Mode:                   string(mode),
