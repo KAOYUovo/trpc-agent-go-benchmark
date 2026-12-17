@@ -8,7 +8,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 
-BATCH_SIZE = 12
+BATCH_SIZE = 6
 
 EXTRACTION = """For each observation, do the shared stored memories preserve its key facts?
 Allow paraphrases and combining memories. Resolve relative dates using the observation's session date.
@@ -30,7 +30,7 @@ Return only one flat JSON object mapping every input item ID to a JSON boolean, 
 
 def request_judgments(prompt, payload):
     body = {"model": os.environ["MODEL_NAME"], "temperature": 0,
-            "response_format": {"type": "json_object"}, "max_tokens": 2048,
+            "response_format": {"type": "json_object"}, "max_tokens": 6144,
             "messages": [{"role": "system", "content": prompt + FORMAT},
                          {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]}
     req = urllib.request.Request(os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions",
