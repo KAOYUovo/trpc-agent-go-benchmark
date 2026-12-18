@@ -504,7 +504,8 @@ def collect_memory(c):
             counts=[sample_counts(n, d.get("graded_questions"), "题", d.get("expected_questions"))],
             note="空回答 %d 题" % d["empty_answers"] if d.get("empty_answers") is not None else None)
     for key in ("execution_errors", "extraction_errors", "extraction_rate_limited", "empty_answers",
-                "answer_max_tokens", "empty_at_limit", "empty_known_usage", "empty_finish_reasons", "sample_ids"):
+                "answer_max_tokens", "empty_at_limit", "empty_known_usage", "empty_finish_reasons", "sample_ids",
+                "memory_verdicts"):
         if key in d:
             c.benchmarks[-1][key] = d[key]
     if d.get("memory_checks"):
@@ -874,12 +875,37 @@ def coverage_mismatch(metric, old, bench, prev_bench, case_groups):
     return n is not None and prior_n is not None and n != prior_n
 
 
+def is_memory_check(metric):
+    return metric["bench"] == "memory-locomo" and metric["id"].partition(".")[2] in LOCOMO_CHECKS
+
+
+def pair_memory_check(metric, bench, prior):
+    """Pair each check by conversation and item, independently of the other checks."""
+    key = metric["id"].partition(".")[2]
+    metric["ungraded"] = bench["memory_checks"][key]["total"] - metric["n"]
+    metric["prev_ungraded"] = prior["memory_checks"][key]["total"] - metric["prev_n"]
+    current = bench.get("memory_verdicts", {}).get(key)
+    baseline = prior.get("memory_verdicts", {}).get(key)
+    if current is None or baseline is None:
+        return "缺少逐条判分"
+    new, old = index_case_rows(current), index_case_rows(baseline)
+    ids = [k for k in new.keys() & old.keys() if new[k] is not None and old[k] is not None]
+    n = len(ids)
+    if not n:
+        return "无共同有效样本"
+    passed, prev_passed = sum(new[k] for k in ids), sum(old[k] for k in ids)
+    # Preserve the full run for the next baseline, even when this pair has gaps.
+    metric["paired"] = dict(n=n, passed=passed, prev_passed=prev_passed,
+                            value=100 * passed / n, prev=100 * prev_passed / n)
+    return None
+
+
 def comparison_reason(metric, old, bench, prev_bench, case_groups, run, prior_run, *, reference=False):
     if run.get("model") != prior_run.get("model"):
         return "模型不同"
     if bench.get("primary_metric") and bench["primary_metric"] != prev_bench.get("primary_metric"):
         return "主指标已变更，需按新口径重算基线"
-    if bench.get("sample_ids") != prev_bench.get("sample_ids"):
+    if bench.get("sample_ids") != prev_bench.get("sample_ids") and not is_memory_check(metric):
         return "题集不同或未记录"
     if (bench["id"] == "knowledge-zh" and metric["id"].split(".")[-1] in RGB_METRICS
             and bench.get("controlled_ids") != prev_bench.get("controlled_ids")):
@@ -1675,13 +1701,18 @@ def build_scorecard(results_dir, previous, meta, threshold):
         if m["kind"] != "state" and prev is not None and m["value"] is not None:
             reason = None
             if m["kind"] == "score" or core:
-                reason = comparison_reason(m, old, bench, prev_benches.get(m["bench"], {}),
-                                           case_comparison["groups"], meta, previous["run"])
+                prior = prev_benches.get(m["bench"], {})
+                memory_check = is_memory_check(m)
+                reason = comparison_reason(m, old, bench, prior, case_comparison["groups"],
+                                           meta, previous["run"], reference=memory_check)
+                if not reason and memory_check:
+                    reason = pair_memory_check(m, bench, prior)
             if reason:
                 m["comparison_reason"] = reason
                 m["coverage_mismatch"] = True
             else:
-                m["delta"] = m["value"] - prev
+                view = m.get("paired", m)
+                m["delta"] = view["value"] - view["prev"]
     card = {"schema": 2, "run": meta, "previous_run": (previous or {}).get("run"),
             "threshold": threshold, "sections": SECTIONS, "benchmarks": c.benchmarks, "metrics": c.metrics}
     if core:
@@ -1849,6 +1880,10 @@ def skillcraft_tables(card, bench):
 
 
 def metric_value(m, previous=False):
+    if "paired" in m:
+        pair = m["paired"]
+        return "{:,}/{:,} · {:.2f}%".format(pair["prev_passed" if previous else "passed"],
+                                           pair["n"], pair["prev" if previous else "value"])
     value = m["prev" if previous else "value"]
     if value is None:
         return "—"
@@ -1884,7 +1919,7 @@ def metric_change(m):
         return "—"
     if m["kind"] == "state":
         return "持平" if m["value"] == m["prev"] else "%s → %s" % (metric_value(m, True), metric_value(m))
-    change = m["value"] - m["prev"]
+    change = m["delta"] if "paired" in m else m["value"] - m["prev"]
     if m["id"].startswith("tau-retail.pass_hat_") and m["scale"] == 1:
         return signed_points(change * 100, 2) + " 个百分点"
     if m["unit"] in ("%", "百分点"):
@@ -2298,7 +2333,7 @@ def case_change_section(card):
 
 def detail_value(m, previous):
     text = esc(metric_value(m, previous))
-    value = m["prev" if previous else "value"]
+    value = m.get("paired", m)["prev" if previous else "value"]
     if value is None or m["kind"] != "score":
         return text
     signed = m["unit"] == "百分点" or min(m.get("value") or 0, m.get("prev") or 0) < 0
@@ -2306,6 +2341,25 @@ def detail_value(m, previous):
     left = (50 - width if value < 0 else 50) if signed else 0
     return ('%s<span class="native-bar %s" aria-hidden="true"><i class="%s" style="left:%.4f%%;width:%.4f%%"></i></span>' %
             (text, "signed" if signed else "", "prior" if previous else "current", left, width))
+
+
+def memory_comparison_row(m, html=False):
+    def annotate(main, note):
+        return main + ("<small>%s</small>" % note if html else "（%s）" % note)
+
+    def score(previous):
+        prefix = "prev_" if previous else ""
+        raw = "原始 {:,}/{:,} · {:.2f}% · 未评 {:,}".format(
+            m[prefix + "passed"], m[prefix + "n"], m["prev" if previous else "value"], m[prefix + "ungraded"])
+        if "paired" not in m:
+            return raw
+        return annotate(detail_value(m, previous) if html else metric_value(m, previous), raw)
+
+    if "paired" not in m:
+        return m["label"], score(True), score(False), m["comparison_reason"]
+    label = annotate(m["label"], "共同有效 {:,} 条".format(m["paired"]["n"]))
+    change = annotate(metric_change(m), "原始 %s 个百分点" % signed_points(m["value"] - m["prev"], 2))
+    return label, score(True), score(False), change
 
 
 def benchmark_detail(card, row, bench, metrics):
@@ -2321,15 +2375,21 @@ def benchmark_detail(card, row, bench, metrics):
     if ms:
         if card.get("previous_run"):
             p.append('<p class="note">灰柱为可比基线，蓝柱为本次。每行使用该指标自身的量程。</p>')
+        if any("paired" in m for m in ms):
+            p.append('<p class="note">记忆辅助指标按会话和条目 ID 配对，只比较两次都已判分的样本。灰色小字保留各次原始成绩和未评数量。</p>')
         p.append('<div class="scroll"><table class="detail-table"><thead><tr><th>指标 / 单位</th><th>基线</th><th>本次</th><th>实测变化</th></tr></thead><tbody>')
         for m in ms:
-            role = "主指标" if m["id"] in row["metrics"] else "辅助指标"
-            unit = "%" if m["id"].startswith("tau-retail.pass_hat_") else m["unit"]
-            label = '%s <small>%s · %s</small>' % (esc(m["label"]), esc(unit), role)
-            change = metric_change(m)
-            prior = "—" if m.get("comparison_reason") else detail_value(m, True)
+            if "prev_ungraded" in m:
+                label, prior, current, change = memory_comparison_row(m, html=True)
+            else:
+                role = "主指标" if m["id"] in row["metrics"] else "辅助指标"
+                unit = "%" if m["id"].startswith("tau-retail.pass_hat_") else m["unit"]
+                label = '%s <small>%s · %s</small>' % (esc(m["label"]), esc(unit), role)
+                change = esc(metric_change(m))
+                prior = "—" if m.get("comparison_reason") else detail_value(m, True)
+                current = detail_value(m, False)
             p.append('<tr><td>%s</td><td>%s</td><td>%s</td><td class="%s">%s</td></tr>' %
-                     (label, prior, detail_value(m, False), change_color(change), esc(change)))
+                     (label, prior, current, change_color(change), change))
         p.append('</tbody></table></div>')
     if bench["id"] == "anthropic_skills":
         agent = agent_case_details(card)
@@ -3401,10 +3461,13 @@ def render_core_markdown(card):
             if rows:
                 lines.extend(["", "### " + title])
                 table(headings, rows)
-        other = [(m["label"], metric_value(m)) for m in card["metrics"]
-                 if m["bench"] == b["id"] and not m["headline"]]
+        details = [m for m in card["metrics"] if m["bench"] == b["id"] and not m["headline"]]
+        other = [(m["label"], metric_value(m)) for m in details if "prev_ungraded" not in m]
         if other:
             table(("分项与辅助指标", "本次"), other)
+        checks = [memory_comparison_row(m) for m in details if "prev_ungraded" in m]
+        if checks:
+            table(("记忆辅助指标", "基线", "本次", "实测变化"), checks)
         if b["id"] == "anthropic_skills":
             table(("分组", "用例", "结果", "类型", "原因"), agent_case_details(card))
         if b["id"] == "skillcraft":
@@ -3413,7 +3476,7 @@ def render_core_markdown(card):
                 table(headings, rows)
         lines.append("")
     if (card.get("baseline") or {}).get("reason"):
-        lines.append(esc(baseline_text(card["baseline"])))
+        lines.extend([esc(baseline_text(card["baseline"])), ""])
     return "\n".join(lines)
 
 
@@ -3558,8 +3621,7 @@ def load_baseline(path, requested, meta):
         return reject("下载的评分卡来自 #%s，与指定构建号不一致。" % number)
     if number and number == str(meta.get("build_num")):
         return reject("下载的评分卡来自本次构建自身。")
-    different = [label for key, label in (("model", "模型"), ("benchmark_commit", "benchmark 提交"),
-                                           ("gaia_dataset", "GAIA 数据集"))
+    different = [label for key, label in (("model", "模型"), ("gaia_dataset", "GAIA 数据集"))
                  if meta.get(key) and run.get(key) != meta[key]]
     if different:
         return reject("历史评分卡与本次的%s不匹配。" % "、".join(different))

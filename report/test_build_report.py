@@ -85,12 +85,13 @@ class ReportTests(unittest.TestCase):
 
     def test_explicit_baseline_identity_and_compatibility(self):
         path = self.root / "previous.json"
-        meta = {"build_num": "69", "model": "test"}
+        meta = {"build_num": "69", "model": "test", "benchmark_commit": "new"}
         previous = self.card()
-        previous["run"]["build_num"] = "68"
+        previous["run"].update(build_num="68", benchmark_commit="old")
         path.write_text(json.dumps(previous))
-        for requested, mode in [("", "last_success"), (" 68 ", "specified")]:
+        for requested, mode in [(None, "file"), ("", "last_success"), (" 68 ", "specified")]:
             old, info = build_report.load_baseline(path, requested, meta)
+            self.assertIsNotNone(old, info["reason"])
             self.assertEqual(old["run"]["build_num"], "68")
             self.assertEqual((info["mode"], info["used_build"]), (mode, "68"))
         for requested, reason in [("67", "不一致"), ("69", "自身"), ("oops", "正整数")]:

@@ -471,6 +471,69 @@ class CoreReportTests(unittest.TestCase):
                               "0% · 0 / 2", "语义回答正确率", "— · 未评 3"):
                     self.assertIn(value, text)
 
+    def memory_card(self, rows, previous=None):
+        data = self.read("memory-final")
+        data["memory_verdicts"] = rows
+        data["memory_checks"] = {
+            key: dict(passed=sum(v is True for _, _, v in items),
+                      graded=sum(type(v) is bool for _, _, v in items), total=len(items))
+            for key, items in rows.items()}
+        self.write("memory-final", data)
+        return self.card(previous)
+
+    def test_memory_history_uses_each_checks_common_verdicts(self):
+        before = self.memory_card({
+            "extraction_coverage": [["a", "1", True], ["b", "1", False], ["a", "2", None]],
+            "retrieval_recall": [["a", "1", False], ["a", "2", True], ["a", "3", None]],
+            "semantic_accuracy": [["a", "1", True], ["b", "1", False]]})
+        rows = {
+            "extraction_coverage": [["a", "2", False], ["b", "1", True], ["a", "1", True]],
+            "retrieval_recall": [["a", "3", False], ["a", "2", None], ["a", "1", True]],
+            "semantic_accuracy": [["a", "1", None], ["b", "1", False]]}
+        card = self.memory_card(rows, before)
+        metrics = report.metric_lookup(card)
+        for name, n, old, new, delta in [("extraction_coverage", 2, 1, 2, 50),
+                                         ("retrieval_recall", 1, 0, 1, 100),
+                                         ("semantic_accuracy", 1, 0, 0, 0)]:
+            m = metrics["memory-locomo." + name]
+            pair = m["paired"]
+            self.assertEqual((pair["n"], pair["prev_passed"], pair["passed"], m["delta"]), (n, old, new, delta))
+        self.assertEqual(metrics["memory-locomo.official_score"]["delta"], 0)
+        for render in (report.render_html, report.render_markdown):
+            text = render(card)
+            for value in ("共同有效 2 条", "2/2 · 100.00%", "原始 1/2 · 50.00% · 未评 1",
+                          "原始 2/3 · 66.67% · 未评 0", "+50.00 个百分点", "原始 +16.67 个百分点"):
+                self.assertIn(value, text)
+        self.assertIn('class="current" style="left:0.0000%;width:100.0000%"', report.render_html(card))
+        # A third build can use the item that was ungraded in the first one.
+        again = report.metric_lookup(self.memory_card(rows, card))["memory-locomo.extraction_coverage"]
+        self.assertEqual((again["paired"]["n"], again["prev_n"], again["prev_passed"], again["delta"]), (3, 3, 2, 0))
+
+    def test_memory_history_requires_matching_verdicts_and_dataset(self):
+        key = "memory-locomo.semantic_accuracy"
+        before = self.memory_card({"semantic_accuracy": [["a", "1", True]]})
+        after = {"semantic_accuracy": [["b", "1", True]]}
+        m = report.metric_lookup(self.memory_card(after, before))[key]
+        self.assertIsNone(m["delta"])
+        self.assertEqual(m["comparison_reason"], "无共同有效样本")
+        del report.bench_lookup(before)["memory-locomo"]["memory_verdicts"]
+        card = self.memory_card(after, before)
+        m = report.metric_lookup(card)[key]
+        self.assertIsNone(m["delta"])
+        self.assertEqual(m["comparison_reason"], "缺少逐条判分")
+        for render in (report.render_html, report.render_markdown):
+            text = render(card)
+            self.assertIn("缺少逐条判分", text)
+            self.assertEqual(text.count("原始 1/1 · 100.00% · 未评 0"), 2)
+        before = self.memory_card(after)
+        report.bench_lookup(before)["memory-locomo"]["sample_ids"].append("a/1")
+        metrics = report.metric_lookup(self.memory_card(after, before))
+        self.assertEqual(metrics[key]["paired"]["n"], 1)
+        self.assertEqual(metrics["memory-locomo.official_score"]["comparison_reason"], "题集不同或未记录")
+        self.meta["locomo_commit"] = "other"
+        m = report.metric_lookup(self.memory_card(after, before))[key]
+        self.assertEqual(m["comparison_reason"], "数据版本或配置不同")
+
     def write_partial_verdicts(self):
         data = self.read("go-benchmarks-report")
         data["benchmarks"]["toolsearch"]["modes"]["keyword"].update(execution_errors=1, score=None)
@@ -714,6 +777,11 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(benches["memory-locomo"]["missing_judgments"], 0)
         self.assertEqual(benches["memory-locomo"]["empty_answers"], 1)
         self.assertIn("记忆提取失败 19 次", report.render_markdown(card))
+
+    def test_missing_baseline_message_ends_before_next_ci_command(self):
+        card = self.card()
+        _, card["baseline"] = report.load_baseline(None, None, card["run"])
+        self.assertTrue(report.render_markdown(card).endswith("\n"))
 
     def test_no_artifacts_or_baseline(self):
         self.meta["model"] = '<script>alert("test")</script>'
