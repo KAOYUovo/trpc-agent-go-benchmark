@@ -1312,6 +1312,19 @@ CHECK_MODULES = {
     "gaia": (("工具调用", "FunctionCallResponseProcessor"), ("结果返回", "runner")),
 }
 
+# Explain what the primary score measures. Run-specific evidence comes from the analysis.
+DECLINE_EXPLANATIONS = {
+    "toolsearch": "在多轮对话中，助手更容易选错或漏选工具。只要有一轮没选对，整段对话就算未通过。",
+    "activationbench": "按需启用工具时，助手完成任务的成功率降低了。例如，用户要求安排会议，助手可能只查到了空闲时间，却没有创建日程。",
+    "anthropic_skills": "需要按技能说明完成的任务中，符合要求的结果变少了。例如，助手可能生成了文件，却漏掉了用户要求的内容。",
+    "knowledge-zh": "查阅知识库后，助手给出完整答案的情况变少了。例如，用户同时问时间和地点，只答对时间也算未命中。",
+    "memory-locomo": "用户问起以前聊过的事时，助手的回答与参考答案差异更大。遗漏细节、在缺少依据时猜测答案，甚至换一种说法，都可能失分。",
+    "summary-lme": "长对话压缩成摘要后，助手更容易答错用户之前提过的细节。例如，它可能记得用户养了猫，却答不出猫的名字。",
+    "skillcraft": "允许助手复用已学技能时，任务通过率比上次低。要判断这些技能是否有帮助，还要看本次不使用这些技能时的表现。",
+    "tau-retail": "助手在一次对话中办妥退换货等业务的成功率降低了。例如，助手可能口头确认了退货，却没有在系统里提交申请。",
+    "gaia": "面对需要查资料或分步推理的问题，助手最终答对的题目变少了。即使中间步骤正确，最终答案有误也会失分。",
+}
+
 
 def paired_p_value(deltas):
     """Exact two-sided sign flips. Flip a whole conversation/task as one unit."""
@@ -3885,9 +3898,9 @@ def priority_checks(card):
         if change.get("status") in ("up", "down"):
             modules = "或".join("%s（%s）" % item for item in CHECK_MODULES[b["id"]])
             if change["status"] == "up":
-                yield "可能受益模块　%s 的提升可能与%s有关。" % (b["label"], modules)
+                yield b["id"], True, "可能受益模块　%s 的提升可能与%s有关。" % (b["label"], modules)
             else:
-                yield "排查方向　%s 可能涉及%s。" % (b["label"], modules)
+                yield b["id"], False, "排查方向　%s 可能涉及%s。" % (b["label"], modules)
 
 
 def detail_evidence(card, b):
@@ -3944,6 +3957,11 @@ def focus_rows(card):
         yield bid, benches[bid]["label"], gain, heading, text, [(label, paths[label]) for label in labels], detail
 
 
+def focus_body(bid, gain, text):
+    intro = "" if gain else "<p><strong>指标解读　</strong>%s</p>" % esc(DECLINE_EXPLANATIONS[bid])
+    return intro + "<p>%s</p>" % esc(text)
+
+
 def render_focus(card):
     items = []
     for bid, label, gain, heading, text, modules, _ in focus_rows(card):
@@ -3951,10 +3969,10 @@ def render_focus(card):
         scope = "可能受益模块" if gain else "排查方向"
         paths = "".join('<span>%s <code>%s</code></span>' % (esc(name), esc(path)) for name, path in modules)
         items.append('<article class="focus-item"><div class="focus-head"><h4>%s%s · %s</h4>'
-                     '<span class="sources"><a href="#row-%s">查看明细</a></span></div><p>%s</p>'
+                     '<span class="sources"><a href="#row-%s">查看明细</a></span></div>%s'
                      '<div class="focus-scope"><span class="scope-label">%s</span>'
                      '<div class="steps">%s</div></div></article>' %
-                     (prefix, esc(label), esc(heading), esc(bid), esc(text), scope, paths))
+                     (prefix, esc(label), esc(heading), esc(bid), focus_body(bid, gain, text), scope, paths))
     if items:
         return '<div class="check focus-row"><dt>重点关注</dt><dd>%s</dd></div>' % "".join(items)
     return ""
@@ -4016,7 +4034,7 @@ def render_changes(card):
         parts.append('<div class="%s"><dt>%s</dt><dd class="change-links">%s</dd></div>' % (css, label, " ".join(links)))
     parts.append(render_focus(card))
     if not ai and (c["regressions"] or c["improvements"]):
-        notes = "".join("<p>%s</p>" % esc(text) for text in priority_checks(card))
+        notes = "".join(focus_body(bid, gain, text) for bid, gain, text in priority_checks(card))
         parts.append('<div class="check"><dt>重点关注</dt><dd>%s</dd></div>' % notes)
     return "".join(parts) + '</dl>'
 
@@ -4082,6 +4100,10 @@ def render_core_html(card):
 
 
 def render_core_markdown(card):
+    def focus_copy(bid, gain, text):
+        intro = "" if gain else "\n\n  **指标解读**　%s\n\n  " % esc(DECLINE_EXPLANATIONS[bid])
+        return intro + esc(text)
+
     c, run = card["conclusions"], card["run"]
     metrics = metric_lookup(card)
     lines = ["# trpc-agent-go 评测报告 #%s %s" % (esc(run.get("build_num") or "—"), esc(run.get("source"))), "",
@@ -4094,14 +4116,14 @@ def render_core_markdown(card):
         if rows:
             lines.append("- **%s**　%s" % (label, esc("、".join(map(change_note, rows)))))
     if c.get("analysis"):
-        for _, label, gain, heading, text, modules, _ in focus_rows(card):
+        for bid, label, gain, heading, text, modules, _ in focus_rows(card):
             priority = "收益" if gain else "P0"
-            lines.append("- **重点关注　%s %s · %s**　%s" % (priority, esc(label), esc(heading), esc(text)))
+            lines.append("- **重点关注　%s %s · %s**　%s" % (priority, esc(label), esc(heading), focus_copy(bid, gain, text)))
             scope = "可能受益模块" if gain else "排查方向"
             lines.append("  - **%s**　%s" % (scope, " → ".join("%s（%s）" % m for m in modules)))
     else:
-        for text in priority_checks(card):
-            lines.append("- **重点关注**　" + esc(text))
+        for bid, gain, text in priority_checks(card):
+            lines.append("- **重点关注**　" + focus_copy(bid, gain, text))
     lines.extend(["", "## 评测明细"])
     for bid, label, gain, _, _, _, detail in focus_rows(card):
         if detail:

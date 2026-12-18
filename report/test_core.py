@@ -209,7 +209,7 @@ class CoreReportTests(unittest.TestCase):
             self.assertNotIn("组合题通过率提升，更多产物", text)
             for label in ("重点关注", "可能受益模块", "tool/skill", "收益分析", "得分样本", "反向对照", "通过了验收"):
                 self.assertIn(label, text)
-            for label in ("排查方向", "失分分析", "失分样本", "优先处理", "P0 ", "任务用量下降"):
+            for label in ("指标解读", "排查方向", "失分分析", "失分样本", "优先处理", "P0 ", "任务用量下降"):
                 self.assertNotIn(label, text)
         self.assertNotIn('class="priority P0"', report.render_html(card))
 
@@ -261,6 +261,12 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(html.count('class="priority gain"'), 1)
         self.assertEqual(html.count('class="ai-body"'), 3)
         self.assertIn("AI 收益与失分分析", html)
+        self.assertEqual(set(report.DECLINE_EXPLANATIONS), set(report.CORE))
+        for text in (html, report.render_markdown(card)):
+            self.assertEqual(text.count("指标解读"), 2)
+            for bid in ("activationbench", "gaia"):
+                self.assertEqual(text.count(report.DECLINE_EXPLANATIONS[bid]), 1)
+            self.assertNotIn(report.DECLINE_EXPLANATIONS["anthropic_skills"], text)
 
     def test_single_analysis_request_and_clickable_evidence(self):
         card = self.skills_card(False, self.skills_card(True))
@@ -525,8 +531,11 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual(list(report.action_evidence(ai)), [["summary-lme.history", "summary-lme.trace"]])
         self.assertIn("其中 7 道实际调用了检索", ai["evidence"]["summary-lme.trace"])
         self.assertNotIn("private instruction", json.dumps(ai))
+        explanation = report.DECLINE_EXPLANATIONS["summary-lme"]
         for render in (report.render_html, report.render_markdown):
-            self.assertIn("可能涉及会话摘要生成（session/summary）或上下文组装（ContentRequestProcessor）", render(lost))
+            text = render(lost)
+            self.assertIn(explanation, text)
+            self.assertIn("可能涉及会话摘要生成（session/summary）或上下文组装（ContentRequestProcessor）", text)
         action = dict(priority="P0", title="复核会话摘要", analysis="核对摘要与原始证据。",
                       evidence=["summary-lme.history", "summary-lme.trace"])
         observation = dict(title="复核会话摘要", analysis="新增错题在完整对话下均答对。", evidence=["summary-lme.history"])
@@ -540,6 +549,9 @@ class CoreReportTests(unittest.TestCase):
             intro, details = rendered.split("报告结论", 1)[1].split(end, 1)
             for text in ("复核会话摘要", "明显下降", "P0"):
                 self.assertIn(text, intro)
+            self.assertLess(intro.index("重点关注"), intro.index("指标解读"))
+            self.assertLess(intro.index(explanation), intro.index(observation["analysis"]))
+            self.assertNotIn(explanation, details)
             for text in ("其中 7 道实际调用了检索", "失分样例", "配对检验", "-100.00 个百分点"):
                 self.assertNotIn(text, intro)
                 self.assertIn(text, details)
@@ -558,7 +570,7 @@ class CoreReportTests(unittest.TestCase):
         for text in (report.render_html(changed), report.render_markdown(changed)):
             self.assertIn("未发现明显的框架性能回退", text)
             self.assertIn("提示词有变", text)
-            for label in ("优先处理", "排查方向", "重点关注", "AI 分析"):
+            for label in ("优先处理", "排查方向", "重点关注", "指标解读", "AI 分析"):
                 self.assertNotIn(label, text)
         ai = report.analysis_input(changed)
         self.assertEqual(ai["focus"], [])
