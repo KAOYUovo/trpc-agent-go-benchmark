@@ -390,6 +390,9 @@ def configure_tau2_evaluator_models(args: argparse.Namespace) -> None:
     import tau2.config as tau2_config
     from tau2.evaluator import evaluator_nl_assertions
     llm_args = {"temperature": args.nl_assertions_temperature}
+    if args.domain == "retail" and args.nl_assertions_model.startswith("openai/"):
+        # The text judge decodes the entire reply with json.loads.
+        llm_args["response_format"] = {"type": "json_object"}
     tau2_config.DEFAULT_LLM_NL_ASSERTIONS = args.nl_assertions_model
     tau2_config.DEFAULT_LLM_NL_ASSERTIONS_ARGS = llm_args
     evaluator_nl_assertions.DEFAULT_LLM_NL_ASSERTIONS = args.nl_assertions_model
