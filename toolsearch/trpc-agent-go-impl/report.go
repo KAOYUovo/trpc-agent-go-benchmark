@@ -130,13 +130,15 @@ type SummaryRun struct {
 }
 
 type SummaryTurn struct {
-	TurnID           string   `json:"turnId"`
-	MetricScore      float64  `json:"metricScore"`
-	ExpectedTool     string   `json:"expectedTool"`
-	ActualTools      []string `json:"actualTools"`
-	DurationMs       int64    `json:"durationMs"`
-	ChatTokens       int      `json:"chatTokens"`
-	ToolSearchTokens int      `json:"toolsearchTokens"`
+	Question         string          `json:"question,omitempty"`
+	ToolCalls        []*evalset.Tool `json:"toolCalls,omitempty"`
+	TurnID           string          `json:"turnId"`
+	MetricScore      float64         `json:"metricScore"`
+	ExpectedTool     string          `json:"expectedTool"`
+	ActualTools      []string        `json:"actualTools"`
+	DurationMs       int64           `json:"durationMs"`
+	ChatTokens       int             `json:"chatTokens"`
+	ToolSearchTokens int             `json:"toolsearchTokens"`
 }
 
 func BuildSummaryFile(cfg BenchmarkConfig, result *evaluation.EvaluationResult, report *Report, wall time.Duration) *SummaryFile {
@@ -205,18 +207,25 @@ func BuildSummaryFile(cfg BenchmarkConfig, result *evaluation.EvaluationResult, 
 				turnID := ""
 				expected := ""
 				actualTools := []string(nil)
+				var calls []*evalset.Tool
+				var question string
 				if invRes.ExpectedInvocation != nil {
 					turnID = invRes.ExpectedInvocation.InvocationID
 					expected = FirstToolName(invRes.ExpectedInvocation)
+					if msg := invRes.ExpectedInvocation.UserContent; msg != nil {
+						question = msg.Content
+					}
 				}
 				if invRes.ActualInvocation != nil {
 					actualTools = ToolNames(invRes.ActualInvocation)
+					calls = invRes.ActualInvocation.Tools
 				}
 				turnStats := TurnStats{}
 				if report != nil {
 					turnStats = report.LookupTurn(r.SessionID, turnID)
 				}
 				rs.Turns = append(rs.Turns, SummaryTurn{
+					Question: question, ToolCalls: calls,
 					TurnID:           turnID,
 					MetricScore:      firstMetricScore(invRes),
 					ExpectedTool:     expected,

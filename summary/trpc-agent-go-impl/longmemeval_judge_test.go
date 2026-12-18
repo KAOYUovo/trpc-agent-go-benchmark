@@ -112,3 +112,26 @@ func TestRejudgeLME(t *testing.T) {
 		}
 	}
 }
+
+func TestAnswerTraceKeepsOnlyLastCompressedRequest(t *testing.T) {
+	trace := LMEAnswerTrace{SummaryText: "retained facts"}
+	reason := "stop"
+	arg := &model.AfterModelArgs{
+		Request:  &model.Request{Messages: []model.Message{model.NewUserMessage("first")}},
+		Response: &model.Response{Choices: []model.Choice{{FinishReason: &reason}}},
+	}
+	if res, err := trace.capture(context.Background(), arg); res != nil || err != nil {
+		t.Fatal("capture changed the model response")
+	}
+	arg.Request.Messages[0].Content = "last"
+	trace.capture(context.Background(), arg)
+	arg.Request.Messages[0].Content = "mutated"
+	if trace.FinishReason != "stop" || len(trace.Input) != 1 || trace.Input[0].Content != "last" {
+		t.Fatalf("unexpected capture: %+v", trace)
+	}
+	var full LMEAnswerTrace
+	full.capture(context.Background(), arg)
+	if len(full.Input) != 0 || full.FinishReason != "stop" {
+		t.Fatalf("expected only finish reason: %+v", full)
+	}
+}

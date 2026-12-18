@@ -431,3 +431,16 @@ func TestPromptsUseAvailableExecutionTool(t *testing.T) {
 		require.Contains(t, prompt, "workspace_exec")
 	}
 }
+
+func TestAgentCaseCaptureJoinsCallsByIDAndRedacts(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "private-value")
+	var got agentCaseResult
+	got.capture("inspect", runCapture{
+		AnswerText: "done", ToolCalls: []toolCall{{ID: "a", Name: "skill_load"}, {ID: "b", Name: "skill_run", Args: []byte("private-value")}},
+		ToolResults: []toolResult{{ToolID: "b", Content: "private-value"}, {ToolID: "a", Content: "loaded"}},
+	})
+	require.Len(t, got.Steps, 2)
+	require.Equal(t, "loaded", got.Steps[0].Result)
+	require.NotContains(t, got.Steps[1].Arguments, "private-value")
+	require.NotContains(t, got.Steps[1].Result, "private-value")
+}

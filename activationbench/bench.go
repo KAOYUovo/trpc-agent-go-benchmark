@@ -73,6 +73,7 @@ type SkillSpec struct {
 
 // CallRecord records one executed benchmark tool call.
 type CallRecord struct {
+	Result    string `json:"result,omitempty"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments,omitempty"`
 	Succeeded bool   `json:"succeeded"`

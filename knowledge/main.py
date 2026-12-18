@@ -272,6 +272,9 @@ def run_evaluation(
                 {
                     "question": qa.question,
                     "retrieval_queries": retrieval_queries,
+                    "prediction": answer,
+                    "reference": qa.answer,
+                    "contexts": [r.content for r in search_results],
                 }
             )
         except Exception as e:

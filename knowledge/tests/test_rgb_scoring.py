@@ -25,7 +25,7 @@ class RGBScoringTest(unittest.TestCase):
                 with self.subTest(ragas_failed=failed), redirect_stdout(StringIO()):
                     kb = Mock(last_trace=None)
                     kb.answer.side_effect = [
-                        ("n y 2025", []), ("NY", []), ("", []),
+                        ("n y 2025", [Mock(content="first", metadata={}), Mock(content="second", metadata={})]), ("NY", []), ("", []),
                         ("信息不足，可能是 NY 2025", []), RuntimeError("timeout"),
                     ]
                     scores = {"context_recall": 0.5}
@@ -40,6 +40,10 @@ class RGBScoringTest(unittest.TestCase):
                     self.assertEqual(evaluator.evaluate.call_args.args[0][0].ground_truth, "纽约; 2025")
                     self.assertEqual([r["rgb_id"] for r in rows], [f"rgb_zh_int_{i}" for i in range(1, 6)])
                     self.assertEqual([r["answer_hit"] for r in rows], [True, False, False, False, None])
+                    self.assertEqual(rows[0]["prediction"], "n y 2025")
+                    self.assertEqual(rows[0]["reference"], "纽约; 2025")
+                    self.assertEqual(rows[0]["contexts"], ["first", "second"])
+                    self.assertEqual(rows[1]["contexts"], [])
                     self.assertEqual(rows[0]["scores"], {} if failed else scores)
                     self.assertEqual(rows[-1]["scores"], {})
 

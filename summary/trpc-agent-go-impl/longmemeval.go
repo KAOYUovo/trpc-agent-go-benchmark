@@ -68,8 +68,38 @@ Required behavior:
 - If session_search returns hits but the context is insufficient, call session_load on the best hit.
 - Do not claim information is unavailable if session_search returned relevant hits.`
 
+type LMEInputMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// Only record the final answer request for compressed modes, never duplicate the full history.
+type LMEAnswerTrace struct {
+	SummaryText  string            `json:"summary_text,omitempty"`
+	Input        []LMEInputMessage `json:"answer_input,omitempty"`
+	FinishReason string            `json:"answer_finish_reason,omitempty"`
+}
+
+func (t *LMEAnswerTrace) capture(_ context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+	if args.Response == nil || len(args.Response.Choices) == 0 {
+		return nil, nil
+	}
+	choice := args.Response.Choices[0]
+	if choice.FinishReason != nil {
+		t.FinishReason = *choice.FinishReason
+	}
+	if t.SummaryText != "" && args.Request != nil {
+		t.Input = nil
+		for _, msg := range args.Request.Messages {
+			t.Input = append(t.Input, LMEInputMessage{Role: string(msg.Role), Content: msg.Content})
+		}
+	}
+	return nil, nil
+}
+
 // LMEModeResult stores one mode's answer, metrics, and token usage.
 type LMEModeResult struct {
+	LMEAnswerTrace
 	JudgeFinishReason      string        `json:"judge_finish_reason,omitempty"`
 	JudgeUsage             *TokenUsage   `json:"judge_usage,omitempty"`
 	Correct                *bool         `json:"correct,omitempty"`
@@ -435,7 +465,8 @@ func (b *LongMemEvalBenchmark) runLMEMode(
 	}
 	_ = sess
 
-	ag := b.newLMEAgent(llm, mode)
+	trace := LMEAnswerTrace{SummaryText: summaryText}
+	ag := b.newLMEAgent(llm, mode, &trace)
 	r := runner.NewRunner(appName, ag, runner.WithSessionService(svc))
 	defer r.Close()
 
@@ -460,6 +491,7 @@ func (b *LongMemEvalBenchmark) runLMEMode(
 	trimmedAnswer := strings.TrimSpace(answer)
 
 	result := &LMEModeResult{
+		LMEAnswerTrace:         trace,
 		Mode:                   string(mode),
 		Answer:                 trimmedAnswer,
 		Metrics:                evaluateLMEMetrics(inst.Answer, trimmedAnswer),
@@ -483,6 +515,7 @@ func (b *LongMemEvalBenchmark) runLMEMode(
 func (b *LongMemEvalBenchmark) newLMEAgent(
 	llm model.Model,
 	mode lmeRunMode,
+	trace *LMEAnswerTrace,
 ) agent.Agent {
 	instruction := lmeInstruction
 	if mode == lmeModeOnDemand {
@@ -491,6 +524,7 @@ func (b *LongMemEvalBenchmark) newLMEAgent(
 
 	opts := []llmagent.Option{
 		llmagent.WithModel(llm),
+		llmagent.WithModelCallbacks(model.NewCallbacks().RegisterAfterModel(trace.capture)),
 		llmagent.WithInstruction(instruction),
 		llmagent.WithGenerationConfig(model.GenerationConfig{
 			Stream:      false,

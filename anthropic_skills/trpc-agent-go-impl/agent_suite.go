@@ -199,14 +199,14 @@ func runAgentSuite(
 	if !skipDocCases {
 		for _, s := range selected {
 			name := s.Name
-			cases = append(cases, agentCase{"doc", name, func(*agentCaseResult) error {
-				return runAgentDocCase(r, repo, name, stats, debug, progress)
+			cases = append(cases, agentCase{"doc", name, func(result *agentCaseResult) error {
+				return runAgentDocCase(result, r, repo, name, stats, debug, progress)
 			}})
 		}
 	}
 	if withExec && !skipDocCases {
-		cases = append(cases, agentCase{"extra", skillInternalComms, func(*agentCaseResult) error {
-			return runInternalCommsSelectDocsCase(r, repo, debug, progress)
+		cases = append(cases, agentCase{"extra", skillInternalComms, func(result *agentCaseResult) error {
+			return runInternalCommsSelectDocsCase(result, r, repo, debug, progress)
 		}})
 	}
 	if withExec && onlySkill == "" {
@@ -215,6 +215,7 @@ func runAgentSuite(
 			cases = append(cases, agentCase{"composed", task.name, func(result *agentCaseResult) error {
 				sessionID := agentSessionPrefix + "scenario-" + task.name
 				cap, err := runOnce(r, defaultUserID, sessionID, model.NewUserMessage(task.prompt), debug, progress)
+				result.capture(task.prompt, cap)
 				if err != nil {
 					return err
 				}
@@ -424,12 +425,35 @@ type agentCase struct {
 	run         func(*agentCaseResult) error
 }
 
+type agentToolStep struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments,omitempty"`
+	Result    string `json:"result,omitempty"`
+}
+
+func (c *agentCaseResult) capture(prompt string, run runCapture) {
+	c.Prompt = redactCredentials(prompt)
+	c.Answer = redactCredentials(run.AnswerText)
+	outputs := make(map[string]string)
+	for _, r := range run.ToolResults {
+		if r.ToolID != "" {
+			outputs[r.ToolID] = r.Content
+		}
+	}
+	for _, call := range run.ToolCalls {
+		c.Steps = append(c.Steps, agentToolStep{Name: call.Name, Arguments: redactCredentials(string(call.Args)), Result: redactCredentials(outputs[call.ID])})
+	}
+}
+
 type agentCaseResult struct {
-	Group       string `json:"group"`
-	Name        string `json:"name"`
-	Passed      *bool  `json:"passed"`
-	FailureType string `json:"failure_type,omitempty"`
-	Reason      string `json:"reason,omitempty"`
+	Prompt      string          `json:"prompt,omitempty"`
+	Answer      string          `json:"answer,omitempty"`
+	Steps       []agentToolStep `json:"steps,omitempty"`
+	Group       string          `json:"group"`
+	Name        string          `json:"name"`
+	Passed      *bool           `json:"passed"`
+	FailureType string          `json:"failure_type,omitempty"`
+	Reason      string          `json:"reason,omitempty"`
 	*SkillChecks
 }
 
@@ -526,6 +550,7 @@ func writeAgentCaseResults(workRoot string, results []agentCaseResult) error {
 }
 
 func runAgentDocCase(
+	result *agentCaseResult,
 	r runner.Runner,
 	repo skillrepo.Repository,
 	skillName string,
@@ -541,6 +566,7 @@ func runAgentDocCase(
 
 	sessionID := agentSessionPrefix + skillName
 	cap, err := runOnce(r, defaultUserID, sessionID, msg, debug, progress)
+	result.capture(msg.Content, cap)
 	if err != nil {
 		return err
 	}
@@ -627,6 +653,7 @@ func docCasePrompt(skillName string) string {
 }
 
 func runInternalCommsSelectDocsCase(
+	result *agentCaseResult,
 	r runner.Runner,
 	repo skillrepo.Repository,
 	debug bool,
@@ -640,6 +667,7 @@ func runInternalCommsSelectDocsCase(
 	sessionID := agentSessionPrefix + skillInternalComms + "-docs"
 	start := time.Now()
 	cap, err := runOnce(r, defaultUserID, sessionID, msg, debug, progress)
+	result.capture(msg.Content, cap)
 	if err != nil {
 		return err
 	}

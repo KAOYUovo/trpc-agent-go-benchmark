@@ -454,6 +454,7 @@ func (r *Runner) runTask(
 	activations := inferActivations(requests, qualifiedRequired, toolSpecs, r.config.Lifetime)
 	frameworkCallCount, skillLoadCount := frameworkCallCounts(toolCalls)
 	result := metrics.RunResult{
+		Prompt:             modelPrompt,
 		TaskID:             task.ID,
 		Mode:               string(mode),
 		SessionID:          sessionID,
@@ -673,6 +674,8 @@ func (t *callableTool) Call(ctx context.Context, args []byte) (any, error) {
 	}
 	if err != nil {
 		record.Error = err.Error()
+	} else if encoded, marshalErr := json.Marshal(value); marshalErr == nil {
+		record.Result = string(encoded)
 	}
 	t.state.RecordCall(record)
 	return value, err
@@ -1030,6 +1033,7 @@ func convertCalls(calls []bench.CallRecord) []metrics.CallRecord {
 		result = append(result, metrics.CallRecord{
 			Name:         call.Name,
 			Arguments:    call.Arguments,
+			Result:       call.Result,
 			Succeeded:    call.Succeeded,
 			OutcomeKnown: true,
 			Error:        call.Error,

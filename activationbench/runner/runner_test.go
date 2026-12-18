@@ -140,6 +140,14 @@ func TestRunTaskStaticAndDynamic(t *testing.T) {
 	if dynamic.Requests[0].UsageSource != metrics.UsageSourceReported {
 		t.Fatalf("test model usage source = %q, want reported", dynamic.Requests[0].UsageSource)
 	}
+	if dynamic.Prompt == "" {
+		t.Fatal("model-facing task text missing")
+	}
+	for _, call := range dynamic.ToolCalls {
+		if call.Succeeded && !call.Framework && call.Result == "" {
+			t.Fatalf("missing tool result: %+v", call)
+		}
+	}
 	if len(dynamic.Activations[0].ActivatedTools) != 3 {
 		t.Fatalf("activated tools = %v, want all tools in the set", dynamic.Activations[0].ActivatedTools)
 	}

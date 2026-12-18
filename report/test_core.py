@@ -91,6 +91,14 @@ class CoreReportTests(unittest.TestCase):
     def card(self, previous=None):
         return report.build_scorecard(self.root, previous, dict(self.meta, build_num="2" if previous else "1"), 2)
 
+    def skills_card(self, passed, previous=None):
+        data = self.read("go-benchmarks-report")
+        data["benchmarks"]["anthropic_skills"]["agent_suite"] = "passed" if passed else "failed"
+        data["case_outcomes"]["anthropic_skills.agent_suite"] = [
+            ["task%d" % i, "composed", passed] for i in range(8)]
+        self.write("go-benchmarks-report", data)
+        return self.card(previous)
+
     def test_coverage_and_real_zero(self):
         card = self.card()
         benches = report.bench_lookup(card)
@@ -145,28 +153,122 @@ class CoreReportTests(unittest.TestCase):
             {"task": "c", "variant": "", "execution_issue": "timeout"}]}
         sk["failure_details"]["skillcraft.evolution_pass"] = [{"reason": "raw private log"}]
         data = report.analysis_input(card)
-        facts = data["evidence"]
+        facts = report.analysis_evidence(card)
         complete = {b["id"] for b in card["benchmarks"] if b["scoring_status"] == "complete"}
         self.assertEqual({key.split(".")[0] for key in facts}, complete)
-        self.assertEqual(data["benefit_sources"], ["activationbench.compare"])
+        self.assertEqual(data["benefit_sources"], [])
         self.assertEqual((sk["token_change_percent"], sk["quality_change"], sk["paired"]), (10, -1, 126))
         self.assertEqual(data["regression_sources"], [])
         self.assertIn("新增通过 1 道，新增失败 1 道", facts["skillcraft.pairs"])
         self.assertIn("1/1", facts["skillcraft.lost.tool_iteration_limit"])
         self.assertNotIn("skillcraft.lost.timeout", facts)
-        self.assertNotIn("raw private log", json.dumps(data))
+        self.assertNotIn("raw private log", json.dumps(facts))
         self.assertNotIn("gaia.history", facts)
         self.assertNotIn("summary-lme.modes", facts)
         self.assertIn("gaia.history", report.analysis_evidence(self.card(card)))
 
+    def test_no_request_or_focus_without_a_significant_change(self):
+        base = self.skills_card(False)
+        for card in (base, self.skills_card(False, base)):
+            with patch.object(report, "request_analysis") as ask:
+                report.add_analysis(card)
+            ask.assert_not_called()
+            self.assertNotIn("analysis_error", card["conclusions"])
+            for text in (report.render_html(card), report.render_markdown(card)):
+                for label in ("排查方向", "优先处理", "重点关注", "AI 分析", "可能受益模块"):
+                    self.assertNotIn(label, text)
+
+    def test_improvement_uses_gain_examples_and_benefited_modules(self):
+        base = self.skills_card(False)
+        card = self.skills_card(True, base)
+        self.assertEqual(card["conclusions"]["improvements"], ["anthropic_skills.agent_pass_rate"])
+        series = "anthropic_skills.agent_suite"
+        logs = {series: {"task%d · composed" % i: {"answer": "new"} for i in range(8)}}
+        key = "anthropic_skills.history"
+        pairs = {key: report.paired_examples(card, base, logs, {}, "anthropic_skills"),
+                 "gaia.history": {"unrelated": {"change": "loss"}}}
+        self.assertEqual(len(pairs[key]), 8)
+        pairs[key]["reverse"] = {"series": series, "change": "loss", "current": {"answer": "reverse"}}
+        data = report.analysis_input(card, pairs)
+        self.assertEqual(data["benefit_sources"], [key])
+        self.assertEqual(data["regression_sources"], [])
+        self.assertEqual(list(data["samples"]), [key])
+        self.assertEqual(list(data["evidence"]), [key])
+        detail = {"why": "提交的文件通过了验收。", "verify": "核对同题执行记录。", "modules": ["技能执行"],
+                  "examples": {"task0 · composed": "该组合题本次通过验收。", "reverse": "仍有未通过的题目。"}}
+        benefit = {"title": "组合题通过率提升", "analysis": "组合题通过率提升，更多产物通过验收。", "evidence": [key], "detail": detail}
+        response = {"benefits": [benefit], "concerns": [], "actions": []}
+        for bad in ({"examples": {"reverse": "只有反向对照。"}}, {"modules": ["记忆检索"]}):
+            with self.assertRaises(ValueError):
+                report.validate_analysis(dict(response, benefits=[dict(benefit, detail=dict(detail, **bad))]), data)
+        with patch.object(report, "request_analysis", return_value=(response, {})) as ask:
+            report.add_analysis(card, pairs)
+        ask.assert_called_once_with("test", data)
+        for render in (report.render_html, report.render_markdown):
+            text = render(card)
+            self.assertNotIn("组合题通过率提升，更多产物", text)
+            for label in ("重点关注", "可能受益模块", "tool/skill", "收益分析", "得分样本", "反向对照", "通过了验收"):
+                self.assertIn(label, text)
+            for label in ("排查方向", "失分分析", "失分样本", "优先处理", "P0 ", "任务用量下降"):
+                self.assertNotIn(label, text)
+        self.assertNotIn('class="priority P0"', report.render_html(card))
+
+    def test_gain_prompt_flags_missing_prior_summary(self):
+        key = "summary-lme.history"
+        data = dict(focus=[key], evidence={key: "新增答对"}, regression_sources=[], benefit_sources=[key],
+                    samples={key: {"q": {"change": "gain", "previous": {"answer": "unknown"}}}})
+        reply = {"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
+        with patch.dict("os.environ", OPENAI_BASE_URL="https://example.invalid", OPENAI_API_KEY="test"), \
+                patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())) as send:
+            report.request_analysis("test", data)
+        prompt = json.loads(send.call_args[0][0].data)["messages"][0]["content"]
+        self.assertIn("缺少完整的基线摘要记录", prompt)
+        self.assertIn("benefits 1 条，concerns 和 actions 各 0 条", prompt)
+        self.assertIn("benefits[0] 内填写 detail，至少举一个 gain", prompt)
+
+    def test_mixed_changes_cover_all_significant_benchmarks_once(self):
+        def build(improved, previous=None):
+            gaia = [["task%d" % i, "1", not improved] for i in range(8)]
+            self.write("gaia", {"total": 8, "scorer": "official", "accuracy": 0 if improved else 100,
+                                "passed": 0 if improved else 8, "graded_cases": 8, "timed_out": 0,
+                                "case_outcomes": {"gaia.accuracy": gaia}})
+            go = self.read("go-benchmarks-report")
+            go["benchmarks"]["activationbench"].update(tasks=8, dynamic_pass_rate=int(not improved))
+            go["case_outcomes"]["activationbench.dynamic"] = gaia
+            go["case_outcomes"]["activationbench.static"] = [["task%d" % i, "1", True] for i in range(8)]
+            self.write("go-benchmarks-report", go)
+            return self.skills_card(improved, previous)
+        card = build(True, build(False))
+        data = report.analysis_input(card)
+        self.assertEqual(set(data["regression_sources"]), {"activationbench.history", "gaia.history"})
+        self.assertEqual(data["benefit_sources"], ["anthropic_skills.history"])
+        self.assertEqual(set(data["focus"]), set(data["evidence"]))
+        def row(k):
+            return {"title": "任务验收", "analysis": "核对产物。", "evidence": [k]}
+
+        answer = {"benefits": [row(k) for k in data["benefit_sources"]],
+                  "concerns": [row(k) for k in data["regression_sources"]],
+                  "actions": [dict(row(k), priority="P0") for k in data["regression_sources"]]}
+        for wrong in ([], [row("gaia.history")], [row("toolsearch.history")]):
+            with self.assertRaises(ValueError):
+                report.validate_analysis(dict(answer, benefits=wrong), data)
+        with patch.object(report, "request_analysis", return_value=(answer, {})) as ask:
+            report.add_analysis(card)
+        ask.assert_called_once_with("test", data)
+        html = report.render_html(card)
+        self.assertEqual(html.count('class="focus-item"'), 3)
+        self.assertEqual(html.count('class="priority P0"'), 2)
+        self.assertEqual(html.count('class="priority gain"'), 1)
+        self.assertEqual(html.count('class="ai-body"'), 3)
+        self.assertIn("AI 收益与失分分析", html)
+
     def test_single_analysis_request_and_clickable_evidence(self):
-        card = self.card()
-        items = {"benefits": [{"title": "动态激活", "analysis": "本批任务用量下降。",
-                               "evidence": ["activationbench.compare"]}],
+        card = self.skills_card(False, self.skills_card(True))
+        items = {"benefits": [],
                  "concerns": [{"title": "组合任务未通过", "analysis": "本批组合题均未通过。",
-                               "evidence": ["anthropic_skills.groups"]}],
-                 "actions": [{"priority": "P1", "title": "复查组合任务", "analysis": "核对技能调用记录。",
-                              "evidence": ["anthropic_skills.groups"]}]}
+                               "evidence": ["anthropic_skills.history"]}],
+                 "actions": [{"priority": "P0", "title": "复查组合任务", "analysis": "核对技能调用记录。",
+                              "evidence": ["anthropic_skills.history"]}]}
         result = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(items)}}],
                   "usage": {"total_tokens": 91}}
         with patch.dict("os.environ", OPENAI_BASE_URL="https://example.invalid/v1/", OPENAI_API_KEY="test-secret"), \
@@ -176,39 +278,148 @@ class CoreReportTests(unittest.TestCase):
         req = send.call_args[0][0]
         self.assertEqual(req.full_url, "https://example.invalid/v1/chat/completions")
         self.assertEqual(json.loads(req.data)["model"], "test")
+        self.assertIn('actions[0].evidence 必须完整填写 ["anthropic_skills.history"]',
+                      json.loads(req.data)["messages"][0]["content"])
+        self.assertIn("候选排查模块为技能加载、技能执行", json.loads(req.data)["messages"][0]["content"])
+        self.assertEqual(json.loads(json.loads(req.data)["messages"][1]["content"])["focus"], ["anthropic_skills.history"])
         self.assertNotIn(b"test-secret", req.data)
         self.assertNotIn("test-secret", json.dumps(card))
         html = report.render_html(card)
+        visible = html.split('id="conclusions"', 1)[1].split('<details', 1)[0]
+        for text in ("组合任务未通过", "技能加载 <code>SkillsRequestProcessor</code>", "技能执行 <code>tool/skill</code>", "核对技能调用记录"):
+            self.assertIn(text, visible)
+        self.assertNotIn("ContentRequestProcessor", visible)
+        self.assertNotIn("优先处理", visible)
         for text in (re.sub(r"<[^>]+>", "", html), report.render_markdown(card)):
-            for value in ("AI 分析 · test · 91 Token", "本批任务用量下降。", "Token -75.00%", "核对技能调用记录。"):
+            for value in ("AI 分析 · test · 91 Token", "排查方向", "重点关注", "核对技能调用记录。"):
                 self.assertIn(value, text)
         self.assertIn('href="#row-activationbench"', html)
         self.assertIn('href="#row-anthropic_skills"', html)
         self.assertIn('href="#row-anthropic_skills">查看明细', html)
-        for text in (html, report.render_markdown(card)):
-            self.assertEqual(text.count("Anthropic Skills 分组通过率"), 1)
+        for text, end in ((html, 'id="chart"'), (report.render_markdown(card), "## 评测明细")):
+            intro, details = text.split("报告结论", 1)[1].split(end, 1)
+            self.assertNotIn("动态激活", intro)
+            self.assertNotIn("activationbench", json.dumps(card["conclusions"]["analysis"]))
+            for value in ("91 Token", "失分样例"):
+                self.assertNotIn(value, intro)
+                self.assertIn(value, details)
+            self.assertIn("ActivationBench", details)
+
+    def test_loss_samples_come_from_the_same_task_and_verified_build(self):
+        series = "anthropic_skills.agent_suite"
+        base = self.skills_card(True)
+        card = self.skills_card(False, base)
+        folder = self.root / "previous"
+        folder.mkdir()
+        prev = folder / "scorecard.json"
+        case_id = "task0 · composed"
+        prior_log = {series: {case_id: {"answer": "previous"}}}
+        current_log = {series: {case_id: {"answer": "current"}, "unknown": {"answer": "secret"}}}
+        for number in ["1", "9"]:
+            (folder / "case-evidence.json").write_text(json.dumps({"build_num": number, "cases": prior_log}))
+            with patch.object(report, "collect_case_logs", return_value=current_log):
+                pairs = report.prepare_case_evidence(self.root, self.root, card, base, prev, ["anthropic_skills"])
+            data = report.analysis_input(card, pairs)
+            examples = data["samples"]["anthropic_skills.history"]
+            self.assertEqual(set(examples), {case_id})
+            self.assertNotIn("secret", json.dumps(data))
+            self.assertEqual("previous" in examples[case_id], number == "1")
+            self.assertEqual(examples[case_id]["change"], "loss")
+            if number == "1":
+                self.assertEqual(examples[case_id]["previous"]["answer"], "previous")
+        self.assertEqual(json.loads((self.root / "case-evidence.json").read_text())["build_num"], "2")
+
+    def test_case_analysis_checks_citations_and_places_actions_under_focus(self):
+        base = self.skills_card(True)
+        card = self.skills_card(False, base)
+        key = "anthropic_skills.history"
+        pairs = {key: {"task0": {"series": "anthropic_skills.agent_suite", "change": "loss", "current": {"answer": "<script>example</script>"}},
+                       "task1": {"change": "gain", "current": {"answer": "other"}}}}
+        data = report.analysis_input(card, pairs)
+        detail = {"why": "验收缺少文件。", "verify": "检查工作目录。", "modules": ["技能执行"],
+                  "examples": {"task0": "本次验收未通过。"}}
+        action = {"title": "核查输出", "analysis": "检查写入结果。", "priority": "P0",
+                  "evidence": [key], "detail": detail}
+        response = {"benefits": [], "concerns": [
+            {"title": "文件未通过验收", "analysis": "加载记录存在。", "evidence": [key]}], "actions": [action]}
+        for invalid in [{"modules": ["虚构模块"]}, {"examples": {"unknown": "伪造题号"}},
+                        {"examples": {"task1": "只有反向样本"}}]:
+            with self.assertRaises(ValueError):
+                report.validate_analysis(dict(response, actions=[dict(action, detail=dict(detail, **invalid))]), data)
+        with patch.object(report, "request_analysis", return_value=(response, {})) as send:
+            report.add_analysis(card, pairs)
+        send.assert_called_once()
+        page = report.render_html(card)
+        self.assertIn('id="ai-analysis"', page)
+        self.assertIn("查看记录", page)
+        self.assertIn("&lt;script&gt;example", page)
+        self.assertNotIn("<script>example", page)
+        self.assertNotIn("优先处理", page)
+        self.assertNotIn("手动复盘", page.split('id="conclusions"')[1].split('id="chart"')[0])
+        self.assertIn("检查工作目录。", report.render_markdown(card))
+        self.assertNotIn("task1", card["conclusions"]["analysis"]["records"][key])
+
+    def test_fluctuations_do_not_trigger_analysis_even_with_paired_logs(self):
+        self.gaia(passed=True)
+        base = self.card()
+        self.gaia(passed=False)
+        card = self.card(base)
+        self.assertEqual(report.bench_lookup(card)["gaia"]["change"]["status"], "uncertain")
+        key = "gaia.history"
+        pairs = {key: {"same": {"change": "loss", "current": {"answer": "pending"}}}}
+        with patch.object(report, "request_analysis") as send:
+            report.add_analysis(card, pairs)
+            send.assert_not_called()
+        data = report.analysis_input(card, pairs)
+        self.assertEqual(data["focus"], [])
+        self.assertEqual(data["evidence"], {})
+        self.assertEqual(data["samples"], {})
+        for text in (report.render_html(card), report.render_markdown(card)):
+            self.assertIn("疑似波动", text)
+            self.assertIn("主分持平", text)
+            self.assertNotIn("重点关注", text)
+            self.assertNotIn("AI 分析", text)
+        self.assertEqual(data["regression_sources"], [])
+        self.assertEqual(card["conclusions"]["regressions"], [])
+
+    def test_activation_log_distinguishes_unknown_framework_results_and_tool_visibility(self):
+        c = {"task_id": "calendar", "mode": "dynamic-activation", "required_tools": ["calendar_list"],
+             "requests": [{"visible_tools": ["skill_load"]}, {"visible_tools": ["calendar-tools_calendar_list"]}],
+             "tool_calls": [{"name": "skill_load", "framework": True, "succeeded": False},
+                            {"name": "calendar-tools_calendar_list", "succeeded": False, "outcome_known": True}]}
+        _, _, row = next(report.log_records("go-benchmarks-report", "activationbench/report.json", {"results": [c]}))
+        self.assertEqual(row["visible_required"], [[], ["calendar_list"]])
+        self.assertIsNone(json.loads(row["calls"])[0]["succeeded"])
+        self.assertIs(json.loads(row["calls"])[1]["succeeded"], False)
+
+    def test_qualified_summary_and_model_input_evidence(self):
+        data = [{"question_id": "x", "question": "Where?", "answer": "Name",
+                 "summary": {"summary_text": "Name", "answer_input": [{"content": "context Name"}],
+                             "answer": "Name", "correct": False, "answer_finish_reason": "stop"},
+                 "long_context": {"answer": "Name.", "correct": True},
+                 "summary_ondemand": {"answer": "Name", "correct": True}}]
+        _, cid, row = next(report.log_records("summary-lme-final", "cases.json", data))
+        self.assertEqual(cid, "x")
+        self.assertTrue(row["summary_in_input"])
+        self.assertTrue(row["same_answer_different_verdict"])
+        self.assertEqual(row["search_calls"], 0)
+        self.assertEqual(row["finish"], "stop")
+        self.assertNotIn("search_excerpt", row)
+        self.assertNotIn("private", report.excerpt("Authorization: Bearer private"))
+        self.assertNotIn("test@example.com", report.excerpt("test@example.com"))
+        self.assertIn("Name", report.excerpt("a" * 200 + "Name", 32, "Name"))
+
 
     def test_analysis_rejects_unsupported_claims(self):
-        data = report.analysis_input(self.card())
-        for key, ref, text in [("benefits", "skillcraft.compare", "收益明确"),
-                               ("concerns", "gaia", "新版本退化"),
-                               ("concerns", "toolsearch", "缺判任务已有回答可重判"),
-                               ("concerns", "activationbench", "网关出现限流"),
-                               ("concerns", "unknown", "核查输入"),
-                               ("concerns", "activationbench", "多通过 9 题"),
-                               ("concerns", "toolsearch", "<script>"),
-                               ("actions", "toolsearch", "请先检查执行日志")]:
+        data = report.analysis_input(self.skills_card(True, self.skills_card(False)))
+        for text in ("缺判任务已有回答可重判", "网关出现限流", "多通过 9 题", "<script>", "明显提升"):
             with self.subTest(text=text), self.assertRaises(ValueError):
-                row = {"title": "分析", "analysis": text, "evidence": [ref]}
-                if key == "actions":
-                    row["priority"] = "P0"
-                items = dict(benefits=[], concerns=[], actions=[])
-                items[key].append(row)
-                report.validate_analysis(items, data)
+                row = {"title": "分析", "analysis": text, "evidence": ["anthropic_skills.history"]}
+                report.validate_analysis(dict(benefits=[row], concerns=[], actions=[]), data)
 
     def test_analysis_failure_keeps_labeled_rule_report_without_retry(self):
         for error in (TimeoutError(), ValueError("bad response")):
-            card = self.card()
+            card = self.skills_card(False, self.skills_card(True))
             original = card["conclusions"]["findings"]
             with patch.object(report, "request_analysis", side_effect=error) as ask, patch("sys.stderr", io.StringIO()):
                 report.add_analysis(card)
@@ -216,7 +427,7 @@ class CoreReportTests(unittest.TestCase):
             self.assertEqual(card["conclusions"]["findings"], original)
             for text in (report.render_html(card), report.render_markdown(card)):
                 self.assertIn("规则总结", text)
-                self.assertIn("动态激活比静态挂载", text)
+                self.assertIn("Anthropic Skills 可能涉及技能加载", text)
 
     def test_history_includes_partial_scores_and_keeps_identity_checks(self):
         self.lme(True)
@@ -249,9 +460,11 @@ class CoreReportTests(unittest.TestCase):
         ai = report.analysis_input(card)
         self.assertNotIn("anthropic_skills.history", ai["benefit_sources"])
         self.assertEqual(ai["regression_sources"], [])
-        self.assertIn("新增通过 0 次，新增失败 1 次", ai["evidence"]["gaia.history"])
-        self.assertIn("新增通过 1 次，新增失败 0 次", ai["evidence"]["anthropic_skills.history"])
-        self.assertIn("汇总对比", ai["evidence"]["summary-lme.history"])
+        self.assertFalse(ai["evidence"])
+        facts = report.analysis_evidence(card)
+        self.assertIn("新增通过 0 次，新增失败 1 次", facts["gaia.history"])
+        self.assertIn("新增通过 1 次，新增失败 0 次", facts["anthropic_skills.history"])
+        self.assertIn("汇总对比", facts["summary-lme.history"])
         self.assertEqual(report.bench_lookup(card)["gaia"]["change"]["p_value"], 1)
         with self.assertRaises(ValueError):
             report.validate_analysis({"benefits": [], "concerns": [],
@@ -308,21 +521,30 @@ class CoreReportTests(unittest.TestCase):
         lost = self.card(base)
         self.assertEqual(lost["conclusions"]["regressions"], ["summary-lme.accuracy_summary"])
         ai = report.analysis_input(lost)
+        self.assertNotIn("summary-lme.modes", ai["benefit_sources"])
+        self.assertEqual(list(report.action_evidence(ai)), [["summary-lme.history", "summary-lme.trace"]])
         self.assertIn("其中 7 道实际调用了检索", ai["evidence"]["summary-lme.trace"])
         self.assertNotIn("private instruction", json.dumps(ai))
         for render in (report.render_html, report.render_markdown):
-            self.assertIn("会话摘要生成与上下文组装", render(lost))
+            self.assertIn("可能涉及会话摘要生成（session/summary）或上下文组装（ContentRequestProcessor）", render(lost))
         action = dict(priority="P0", title="复核会话摘要", analysis="核对摘要与原始证据。",
                       evidence=["summary-lme.history", "summary-lme.trace"])
-        answer = dict(benefits=[], concerns=[], actions=[action])
+        observation = dict(title="复核会话摘要", analysis="新增错题在完整对话下均答对。", evidence=["summary-lme.history"])
+        answer = dict(benefits=[], concerns=[observation], actions=[action])
         report.validate_analysis(answer, ai)
         with self.assertRaises(ValueError):
             report.validate_analysis(dict(answer, actions=[dict(action, evidence=["summary-lme.history"])]), ai)
         with patch.object(report, "request_analysis", return_value=(answer, {})):
             report.add_analysis(lost)
-        intro = re.sub(r"<[^>]+>", "", report.render_html(lost).split('<section class="panel brief"', 1)[1].split('<details', 1)[0])
-        for text in ("复核会话摘要", "其中 7 道实际调用了检索", "明显下降", "P0"):
-            self.assertIn(text, intro)
+        for rendered, end in [(report.render_html(lost), 'id="chart"'), (report.render_markdown(lost), "## 评测明细")]:
+            intro, details = rendered.split("报告结论", 1)[1].split(end, 1)
+            for text in ("复核会话摘要", "明显下降", "P0"):
+                self.assertIn(text, intro)
+            for text in ("其中 7 道实际调用了检索", "失分样例", "配对检验", "-100.00 个百分点"):
+                self.assertNotIn(text, intro)
+                self.assertIn(text, details)
+            self.assertNotIn("%", intro)
+        self.assertNotIn("实际调用", "".join(lost["conclusions"]["lines"]))
         with self.assertRaises(ValueError):
             report.validate_analysis(dict(answer, actions=[dict(action, priority="P1")]), ai)
         data["answer_instruction"] = "changed"
@@ -330,7 +552,16 @@ class CoreReportTests(unittest.TestCase):
         changed = self.card(base)
         self.assertEqual(changed["conclusions"]["regressions"], [])
         self.assertIn("提示词有变", report.bench_lookup(changed)["summary-lme"]["change"]["reason"])
+        with patch.object(report, "request_analysis") as ask:
+            report.add_analysis(changed)
+        ask.assert_not_called()
+        for text in (report.render_html(changed), report.render_markdown(changed)):
+            self.assertIn("未发现明显的框架性能回退", text)
+            self.assertIn("提示词有变", text)
+            for label in ("优先处理", "排查方向", "重点关注", "AI 分析"):
+                self.assertNotIn(label, text)
         ai = report.analysis_input(changed)
+        self.assertEqual(ai["focus"], [])
         with self.assertRaises(ValueError):
             report.validate_analysis(dict(answer, actions=[dict(action, priority="P1",
                                      evidence=["summary-lme.history"])]), ai)
@@ -344,14 +575,19 @@ class CoreReportTests(unittest.TestCase):
         self.write("go-benchmarks-report", data)
         card = self.card(first)
         ai = report.analysis_input(card)
-        self.assertIn("activationbench.history", ai["benefit_sources"])
-        self.assertIn("动态激活总 Token -25.00%", ai["evidence"]["activationbench.history"])
-        self.assertIn("Token -81.25%", ai["evidence"]["activationbench.compare"])
-        self.assertIn("较基线减少 25.00%", card["conclusions"]["lines"][0])
+        self.assertFalse(ai["benefit_sources"])
+        self.assertFalse(ai["evidence"])
+        facts = report.analysis_evidence(card)
+        self.assertIn("动态激活总 Token -25.00%", facts["activationbench.history"])
+        self.assertIn("Token -81.25%", facts["activationbench.compare"])
+        for rendered, end in [(report.render_html(card), 'id="chart"'), (report.render_markdown(card), "## 评测明细")]:
+            intro, details = rendered.split("报告结论", 1)[1].split(end, 1)
+            self.assertNotIn("%", intro)
+            self.assertIn("较基线 -25.00%", details)
         self.meta["model"] = "other"
         other = self.card(first)
         self.assertNotIn("activationbench.history", report.analysis_evidence(other))
-        self.assertNotIn("较基线减少", "".join(other["conclusions"]["lines"]))
+        self.assertNotIn("用量较基线减少", "".join(other["conclusions"]["lines"]))
 
     def test_no_baseline_uses_within_run_contrasts_not_infrastructure(self):
         self.lme(True)
@@ -363,15 +599,14 @@ class CoreReportTests(unittest.TestCase):
         card["conclusions"] = report.core_conclusions(card)
         for text, end in [(report.render_html(card), 'id="chart"'), (report.render_markdown(card), "| Benchmark")]:
             intro = text.split("报告结论", 1)[1].split(end, 1)[0]
-            self.assertIn("动态激活比静态挂载", intro)
-            self.assertIn("摘要加回查", intro)
+            self.assertIn("与静态挂载相比，动态激活的任务通过率", intro)
+            self.assertIn("启用原文回查", intro)
+            self.assertNotIn("%", intro)
             self.assertIn("组合题", intro)
             for issue in ("执行失败", "评分日志", "未取得评分卡", "补判", "补跑"):
                 self.assertNotIn(issue, intro)
             self.assertIn("未取得评分卡", text)
-        report.validate_analysis({"benefits": [{"title": "回查后准确率更高",
-            "analysis": "摘要加回查高于普通摘要和完整历史。", "evidence": ["summary-lme.modes"]}],
-            "concerns": [], "actions": []}, report.analysis_input(card))
+        self.assertEqual(report.analysis_input(card)["focus"], [])
 
     def test_composed_acceptance_is_distinct_from_skill_evidence(self):
         path = self.root / "go-benchmarks-report/summary.json"
@@ -811,7 +1046,7 @@ class CoreReportTests(unittest.TestCase):
         self.assertNotIn("ActivationBench", "".join(card["conclusions"]["lines"]))
         ai = report.analysis_input(card)
         self.assertNotIn("activationbench", json.dumps(ai))
-        with self.assertRaisesRegex(ValueError, "unknown evidence"):
+        with self.assertRaises(ValueError):
             report.validate_analysis({"benefits": [], "concerns": [
                 {"title": "配对不足", "analysis": "静态和动态均无通过项。", "evidence": ["activationbench"]}],
                 "actions": []}, ai)

@@ -118,6 +118,7 @@ type RequestRecord struct {
 // event API exposes the attempt but not the internal tool result, so
 // Succeeded is intentionally not inferred from the model response.
 type CallRecord struct {
+	Result    string `json:"result,omitempty"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments,omitempty"`
 	Succeeded bool   `json:"succeeded"`
@@ -147,6 +148,7 @@ type ActivationRecord struct {
 
 // RunResult is the complete result for one task/mode pair.
 type RunResult struct {
+	Prompt string `json:"prompt,omitempty"`
 	TaskID string `json:"task_id"`
 	// PairID identifies the same task/repetition in the Static and Dynamic
 	// arms. It is populated by AnnotateRepetition; callers that run a single
