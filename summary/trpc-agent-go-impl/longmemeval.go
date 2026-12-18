@@ -133,6 +133,8 @@ type LMEAggregate struct {
 
 // LMEResults is the output JSON payload for LongMemEval runs.
 type LMEResults struct {
+	AnswerInstruction string `json:"answer_instruction,omitempty"`
+
 	JudgeModel     string           `json:"judge_model,omitempty"`
 	JudgeMaxTokens int              `json:"judge_max_tokens,omitempty"`
 	Timestamp      string           `json:"timestamp"`
@@ -228,6 +230,8 @@ func (b *LongMemEvalBenchmark) Run(ctx context.Context) error {
 	}()
 
 	results := &LMEResults{
+		AnswerInstruction: lmeAnswerInstruction,
+
 		Timestamp:      time.Now().Format(time.RFC3339),
 		Model:          b.cfg.ModelName,
 		DatasetFormat:  "longmemeval",

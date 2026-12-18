@@ -17,6 +17,7 @@ Python 3.6 (tlinux3_ci system python).
 """
 
 import argparse
+from collections import Counter
 from datetime import datetime, timedelta
 import html
 from http.client import HTTPException
@@ -505,7 +506,7 @@ def collect_memory(c):
             note="空回答 %d 题" % d["empty_answers"] if d.get("empty_answers") is not None else None)
     for key in ("execution_errors", "extraction_errors", "extraction_rate_limited", "empty_answers",
                 "answer_max_tokens", "empty_at_limit", "empty_known_usage", "empty_finish_reasons", "sample_ids",
-                "memory_verdicts"):
+                "memory_verdicts", "qa_scores", "snapshot_checks"):
         if key in d:
             c.benchmarks[-1][key] = d[key]
     if d.get("memory_checks"):
@@ -560,6 +561,8 @@ def collect_summary(c):
             b = c.benchmarks[-1]
             b.update(scorer=d.get("judge_model"), judge_max_tokens=d.get("judge_max_tokens"),
                      answers=d.get("answers"), paired=d.get("paired"), sample_ids=d.get("sample_ids"),
+                     qa_scores=d.get("qa_scores", {}), mode_traces=d.get("mode_traces", {}),
+                     answer_instruction=d.get("answer_instruction"),
                      judge_finish_reasons=d.get("judge_finish_reasons"),
                      judge_completion_tokens=d.get("judge_completion_tokens"), ungraded=d.get("ungraded", []),
                      missing_by_mode={mode: (d.get(mode) or {}).get("missing", {}) for mode in LME_MODE})
@@ -1221,7 +1224,7 @@ def reference_history(b, prior, score, old, groups, run, prior_run):
             n, prev_n = rows[0]["current_graded"], rows[0]["baseline_graded"]
         metric["matched"] = matched
     else:
-        # LoCoMo and LongMemEval store aggregates, not per-question scores.
+        # Keep the reported aggregates for incomplete memory runs.
         if not n or not prev_n:
             return None
         before, current = old["value"], score["value"]
@@ -1292,6 +1295,142 @@ def core_overview(card, prev_benches, prev_metrics):
             sk["token_change_percent"] = rate_change(usage["evolution"]["total"], usage["baseline"]["total"])
 
 
+CHANGE_LABELS = (("up", "明显提升"), ("down", "明显下降"), ("uncertain", "疑似波动"), ("flat", "主分持平"))
+CHECK_MODULES = {
+    "toolsearch": "工具检索与候选排序",
+    "activationbench": "工具激活和可见性",
+    "anthropic_skills": "技能加载与执行",
+    "knowledge-zh": "知识召回和证据注入",
+    "memory-locomo": "记忆提取与检索",
+    "summary-lme": "会话摘要生成与上下文组装",
+    "skillcraft": "技能学习与复用",
+    "tau-retail": "多轮状态管理和工具执行",
+    "gaia": "工具执行和最终答案判定",
+}
+
+
+def paired_p_value(deltas):
+    """Exact two-sided sign flips. Flip a whole conversation/task as one unit."""
+    weights = [abs(x) for x in deltas if x]
+    observed = abs(math.fsum(deltas))
+    if not observed:
+        return 1.0
+    # Binary outcomes collapse to integer sums. LoCoMo has only ten conversations.
+    counts = Counter({0: 1})
+    for w in weights:
+        following = Counter()
+        for total, n in counts.items():
+            following[total - w] += n
+            following[total + w] += n
+        counts = following
+    extreme = sum(n for total, n in counts.items() if abs(total) >= observed - 1e-10)
+    return extreme / (2 ** len(weights))
+
+
+def memory_trace(bench, prior, lost):
+    """Summarize recorded events without sending conversations, answers or tool results."""
+    if bench["id"] == "summary-lme":
+        if not bench.get("mode_traces"):
+            return ""
+        rows = [bench["mode_traces"][k] for k in lost]
+        full = sum(r.get("long_context") is True for r in rows)
+        recovered = [r for r in rows if r.get("summary_ondemand") is True]
+        called = sum(r["calls"] > 0 for r in recovered)
+        return ("普通摘要新增错题 %d 道，本次完整历史答对 %d 道，按需回查模式答对 %d 道，"
+                "其中 %d 道实际调用了检索。各模式独立生成摘要。" % (len(rows), full, len(recovered), called))
+    old, new = [b.get("memory_verdicts", {}) for b in (prior, bench)]
+    calls = []
+    for key in ("semantic_accuracy", "retrieval_recall"):
+        a, z = [index_case_rows(v.get(key, [])) for v in (old, new)]
+        calls.append({k for k in a.keys() & z.keys() if a[k] is True and z[k] is False})
+    texts = []
+    if calls[0]:
+        texts.append("辅助语义判定由对变错 %d 题，其中检索也由命中变为未命中 %d 题。" %
+                     (len(calls[0]), len(calls[0] & calls[1])))
+    checks = bench.get("snapshot_checks", {})
+    if any(checks.values()):
+        texts.append("本次 %d 段对话中有 %d 段检索到答题前快照之外的记忆。" %
+                     (len(checks), sum(n > 0 for n in checks.values())))
+    return "".join(texts)
+
+
+def primary_change(card, b, prior):
+    bid = b["id"]
+    view = b["overview"]
+    points = 100 * view["delta"] / view["scale"]
+    reasons = []
+    if "reference_history" in b:
+        reasons.append("评分不完整，分差供参考")
+    units = Counter()
+    gained, lost = [], []
+    trace = ""
+    prompt_changed = False
+    if bid in ("memory-locomo", "summary-lme"):
+        old, new = (x.get("qa_scores", {}) for x in (prior, b))
+        keys = sorted(old.keys() & new.keys())
+        if not keys or old.keys() != new.keys() or len(keys) != b["n"]:
+            reasons.append("缺少完整配对记录")
+        for k in keys:
+            change = new[k] - old[k]
+            # A question and its abstention variant share the original history.
+            unit = k.split("/", 1)[0] if bid == "memory-locomo" else re.sub(r"_abs$", "", k)
+            units[unit] += change
+            if change:
+                (gained if change > 0 else lost).append(k)
+        if bid == "summary-lme":
+            if not b.get("answer_instruction") or not prior.get("answer_instruction"):
+                reasons.append("答题提示词未完整记录")
+            elif b["answer_instruction"] != prior["answer_instruction"]:
+                prompt_changed = True
+                reasons.append("答题提示词有变，需同条件复验")
+        if keys and (bid == "memory-locomo" or lost):
+            trace = memory_trace(b, prior, lost)
+        n = len(keys)
+    else:
+        n = 0
+        for key in case_series_for_score(b["primary_metric"]):
+            group = card["case_comparison"]["groups"].get(key, {})
+            n += group.get("matched", 0)
+            for label, sign, items in (("new_pass", 1, gained), ("new_fail", -1, lost)):
+                for task, _ in group.get(label, []):
+                    # Repetitions, search modes and skill variants share the same task.
+                    unit = task.rsplit("/", 1)[0] if bid == "skillcraft" else task
+                    units[unit] += sign
+                    items.append(task)
+    if not n or "reference_history" in b or not math.isclose(sum(units.values()) * 100 / n, points, abs_tol=1e-8):
+        if not reasons:
+            reasons.append("逐题结果不足以还原主分")
+        p = None
+    else:
+        p = paired_p_value(list(units.values()))
+    if abs(points) < 1e-10:
+        status = "flat"
+    elif reasons or abs(points) + 1e-10 < card["threshold"] or p is None or p >= .05:
+        status = "uncertain"
+    else:
+        status = "up" if points > 0 else "down"
+    if n:
+        if bid == "memory-locomo":
+            detail = "题目 %d 升、%d 降，对话 %d 升、%d 降" % (
+                len(gained), len(lost), sum(x > 0 for x in units.values()), sum(x < 0 for x in units.values()))
+        else:
+            detail = "同题配对 %d 次，新增通过 %d 次，新增失败 %d 次" % (n, len(gained), len(lost))
+        reasons.insert(0, detail)
+    if p is not None and abs(points) > 1e-10:
+        reasons.append("配对检验 p=%.3g" % p)
+    return dict(status=status, points=points, p_value=p, gained=len(gained), lost=len(lost),
+                reason="，".join(reasons), trace=trace, prompt_changed=prompt_changed,
+                examples=list(dict.fromkeys(lost))[:3])
+
+
+def change_summary(card):
+    changes = [b["change"] for b in card["benchmarks"] if "change" in b]
+    totals = Counter(row["status"] for row in changes)
+    return "与基线 #%s 相比，%d 项主指标可比，%s。" % (
+        card["previous_run"].get("build_num") or "—", len(changes),
+        "、".join("%d 项%s" % (totals[k], label) for k, label in CHANGE_LABELS))
+
+
 def core_conclusions(card):
     benches = bench_lookup(card)
     metrics = metric_lookup(card)
@@ -1304,23 +1443,15 @@ def core_conclusions(card):
         return m["delta"] * 100 / m["scale"]
 
     comparable.sort(key=points)
-    down = [m for m in comparable if points(m) < 0]
-    up = [m for m in reversed(comparable) if points(m) > 0]
+    down = [m for m in comparable if benches[m["bench"]]["change"]["status"] == "down"]
+    up = [m for m in reversed(comparable) if benches[m["bench"]]["change"]["status"] == "up"]
     gains, attention, actions = [], [], []
     benefits = [m["bench"] + ".history" for m in up]
     if comparable:
-        verdict = "与基线 #%s 相比，%d 项主指标可比，%d 项提升、%d 项下降、%d 项持平。" % (
-            previous.get("build_num") or "—", len(comparable), len(up), len(down), len(comparable) - len(up) - len(down))
-        partial = sum("reference_history" in b for b in benches.values())
-        if partial:
-            verdict += "其中 %d 项基线或本次评分不完整，分差供参考。" % partial
-        for group, label in ((down, "下降最多"), (up, "提升最多")):
-            if group:
-                m = group[0]
-                verdict += "%s的是 %s，%s → %s（%s）。" % (
-                    label, benches[m["bench"]]["label"], chart_value(m, "prev"), chart_value(m), metric_change(m))
-        if down:
-            actions.append("对照基线复查 %s 的失分用例。" % benches[down[0]["bench"]]["label"])
+        verdict = change_summary(card)
+        for m in down:
+            bid = m["bench"]
+            actions.append("%s 优先核对%s。" % (benches[bid]["label"], CHECK_MODULES[bid]))
         for m in comparable:
             bid = m["bench"]
             change = benches[bid]["overview"].get("token_change")
@@ -1328,7 +1459,7 @@ def core_conclusions(card):
                 continue
             if not m["delta"] and change < 0:
                 benefits.append(bid + ".history")
-            group = gains if change < 0 and m["delta"] >= 0 else attention
+            group = gains if change < 0 and (not m["delta"] or m in up) else attention
             group.append("%s 的%s较基线%s %.2f%%。" % (
                 benches[bid]["label"], CORE_TOKENS[bid][1], "减少" if change < 0 else "增加", abs(change)))
 
@@ -1391,8 +1522,8 @@ def core_conclusions(card):
                 ("优先处理", "".join(actions[:2]))]
     return {"verdict": verdict, "counts": counts, "comparable": len(comparable), "benefit_sources": benefits,
             "lines": [line for _, line in findings], "findings": findings,
-            "regressions": [m["id"] for m in down if -points(m) >= card["threshold"]],
-            "improvements": [m["id"] for m in up if points(m) >= card["threshold"]],
+            "regressions": [m["id"] for m in down],
+            "improvements": [m["id"] for m in up],
             "problems": [b["id"] for b in benches.values() if b["scoring_status"] != "complete" or b["issues"]],
             "level": "warn" if counts["complete"] < len(CORE) or down or not comparable else "good"}
 
@@ -1407,6 +1538,9 @@ def analysis_evidence(card):
     facts = {}
     benches, metrics = bench_lookup(card), metric_lookup(card)
     for bid, b in benches.items():
+        change = b.get("change")
+        if change and change["trace"] and "reference_history" not in b:
+            facts[bid + ".trace"] = b["label"] + " · " + change["trace"]
         if b.get("reference_history"):
             m = b["reference_history"]
             facts[bid + ".history"] = "%s · %s · 参考对比，基线 %s → 本次 %s（%s），%s" % (
@@ -1512,15 +1646,29 @@ def analysis_evidence(card):
                         label, issues.count(code), len(changes), name)
     if benches["gaia"]["scoring_status"] == "complete" and benches["gaia"].get("timed_out"):
         facts["gaia.issues"] = "GAIA 超时并计错 %d 次" % benches["gaia"]["timed_out"]
+    for bid, b in benches.items():
+        if bid + ".history" in facts and "change" in b:
+            change = b["change"]
+            facts[bid + ".history"] += "，脚本判定为" + dict(CHANGE_LABELS)[change["status"]]
+            if change["reason"] and bid in ("summary-lme", "memory-locomo"):
+                facts[bid + ".history"] += "，" + change["reason"]
     return facts
 
 
 ANALYSIS_PROMPT = """为框架工程团队写中文评测摘要。聚焦任务质量、工具与技能调用、信息保留和 Token 用量的变化。
 仅输出一个 JSON 对象，含以下三个数组，每个最多两条。没有对应证据时留空数组。
+分类与统计检验已由脚本完成，禁止重新分类。疑似波动只建议复验，不称作版本退化或收益。
+优先结合 .trace 和同项目 .history 的执行轨迹分析，先描述哪一步有差异，再建议检查一个具体模块或控制变量。
+如提示词有变，先固定提示词复验。按需回查模式答对不代表调用过工具，也不能证明原摘要遗漏。
+检索到快照外记忆只说明记录有差异，建议核对记忆提取完成时机，不能认定为写入故障。
+focus 指定本次逐项分析对象。每个 focus 键必须有一条 actions 引用该键，不得省略。按 focus 顺序写 actions 和 concerns。
+对 .trace 用具体的执行记录解释优先排查哪个模块，明确可核对的依据。使用 .history 时同时引用同项目的 .trace（若有）。
+regression_sources 中的对象优先列为 P0，引用对应 .history。其他对象均为 P1。
+没有明显下降时，针对 .trace 做条件性复验建议。先写观察依据，再写核查模块，避免把线索写成确定原因。
 benefits 写同口径历史提升，再写同一次评测可确认的功能收益，仅引用 benefit_sources 中的证据。
-concerns 先写相对历史基线的下降，再写同次对照中的质量和用量取舍、失分较集中的具体用例组。
+concerns 优先解释 focus 指向的执行环节。没有 focus 时再写同次对照中的质量和用量取舍。
 actions 只建议复查上述表现对应的样本、工具调用、产物或对照记录。P0 只用于 regression_sources 中的历史回退，其余用 P1。
-有历史对比时优先引用 .history，指出主指标和逐题得失。持平时不编造变化。
+持平时不编造变化。
 引用参考对比时注明是共同有效样本或汇总结果的变化，不能推断全部任务的表现。
 没有历史对比时只描述本批对照或当前表现，不推断版本进退。静态与动态、基线组与进化组、摘要的不同模式均属同次对照。
 比较动态激活或技能进化时，同时说明通过情况和 Token 用量。LongMemEval 各模式只使用“准确率”，不称通过率。
@@ -1548,7 +1696,12 @@ actions 元素为 {"priority":"P0或P1","title":"要做的事","analysis":"具�
 def analysis_input(card):
     facts = analysis_evidence(card)
     regressions = [mid.split(".")[0] + ".history" for mid in card["conclusions"]["regressions"]]
-    return {"evidence": facts, "benefit_sources": card["conclusions"]["benefit_sources"], "regression_sources": regressions}
+    focus = list(regressions)
+    for bid in ("summary-lme", "memory-locomo"):
+        if bid + ".trace" in facts and bid + ".history" not in regressions:
+            focus.append(bid + ".trace")
+    return {"evidence": facts, "benefit_sources": card["conclusions"]["benefit_sources"],
+            "regression_sources": regressions, "focus": focus[:2]}
 
 
 def request_analysis(model, data):
@@ -1595,6 +1748,8 @@ def validate_analysis(items, data):
             text = row["title"] + row["analysis"]
             if len(text) > 140 or re.search(r"[\d%％<>\[\]\n]", text.replace("F1", "")):
                 raise ValueError("numbers and markup belong to the renderer")
+            if re.search("明显提升|明显下降|显著提升|显著下降|确认退化|疑似波动", text):
+                raise ValueError("classification belongs to the report")
             if re.search("版本|历史基线|历史对比|上次|上轮|上期", text) and not any(k.endswith(".history") for k in refs):
                 raise ValueError("missing historical comparison")
             if re.search("限流|基础设施|网关|补跑|补判|重判|缺判|执行异常", text):
@@ -1610,6 +1765,12 @@ def validate_analysis(items, data):
                     raise ValueError("invalid action")
                 if row["priority"] == "P0" and not set(refs).intersection(data["regression_sources"]):
                     raise ValueError("action has no historical regression")
+    for key in data["focus"]:
+        priority = "P0" if key in data["regression_sources"] else "P1"
+        trace = key.split(".")[0] + ".trace"
+        required = {key, trace} if trace in data["evidence"] else {key}
+        if not any(required.issubset(row["evidence"]) and row["priority"] == priority for row in items["actions"]):
+            raise ValueError("missing evidence for priority action")
 
 
 def insight_sources(row, items):
@@ -1722,6 +1883,9 @@ def build_scorecard(results_dir, previous, meta, threshold):
     card["case_comparison"] = case_comparison
     if core:
         core_overview(card, prev_benches, prev_metrics)
+        for b in card["benchmarks"]:
+            if b["overview"]["delta"] is not None:
+                b["change"] = primary_change(card, b, prev_benches[b["id"]])
         comparable = {b["id"] for b in card["benchmarks"] if b["overview"]["delta"] is not None}
         case_comparison["groups"] = {key: g for key, g in case_comparison["groups"].items()
                                      if key.split(".")[0] in comparable}
@@ -2995,6 +3159,20 @@ main footer{display:flex;flex-wrap:wrap;gap:6px 16px;justify-content:space-betwe
 }
 main .brief{margin-top:0;padding:16px 19px 17px;border-top:3px solid var(--brand)}
 main .brief .headrow{padding:0}
+main .change-counts{display:grid;grid-template-columns:repeat(4,1fr);border-radius:7px;background:var(--quiet);margin:12px 0;padding:10px 0}
+main .change-counts>div{display:flex;align-items:center;justify-content:center;gap:10px;font-weight:550}
+main .change-counts>div+div{border-left:1px solid var(--edge)}
+main .change-counts b{font-size:22px;line-height:1.2}
+main .change-counts .up{color:var(--positive)}
+main .change-counts .down{color:var(--danger)}
+main .change-counts .uncertain{color:var(--caution)}
+main .changes a{color:var(--ink);text-decoration:none;display:inline-block}
+main .changes a:hover{color:var(--brand);text-decoration:underline}
+main .basis{margin-top:10px;border-top:1px solid var(--edge);font-size:13px}
+main .basis+.basis{margin-top:0}
+main .basis summary{display:flex;align-items:center;justify-content:space-between;color:var(--brand);min-height:36px}
+main .basis p{padding:6px 0}
+@container bench (max-width:640px){main .change-counts>div{flex-direction:column-reverse;font-size:12px;gap:2px}main .change-counts b{font-size:19px}}
 main .brief .headrow h3{font-size:16px}
 main .brief .tagline{font-size:14px;font-weight:600;margin:10px 0 11px;line-height:1.55}
 main .brief .statusrow{gap:5px 10px;color:var(--soft);font-size:12px}
@@ -3154,7 +3332,7 @@ actions.forEach(button=>button.addEventListener("click",()=>{
  title.textContent=active?button.dataset.name:"读图";
  note.textContent=active?button.dataset.note:initial;
 }));
-document.querySelectorAll(".sources a").forEach(link=>link.addEventListener("click",()=>{
+document.querySelectorAll(".sources a, .changes a").forEach(link=>link.addEventListener("click",()=>{
  document.getElementById(link.hash.slice(1)).open=true;
 }));
 </script>
@@ -3346,12 +3524,14 @@ def analysis_label(c):
     return ""
 
 
-def render_insight(row, ai):
+def render_insight(row, ai, show_trace=False):
     p = ['<div class="insight"><strong>']
     if "priority" in row:
         p.append('<span class="priority %s">%s</span>' % (row["priority"], row["priority"]))
     p.append('%s</strong>%s' % (esc(row["title"]), esc(row["analysis"])))
-    sources = insight_sources(row, ai["items"])
+    sources = [ref for ref in row["evidence"] if ref.endswith(".trace")] if show_trace else []
+    if not sources:
+        sources = insight_sources(row, ai["items"])
     if not sources:
         bid = row["evidence"][0].split(".")[0]
         return "".join(p) + '<span class="sources"><a href="#row-%s">查看明细</a></span></div>' % esc(bid)
@@ -3361,6 +3541,72 @@ def render_insight(row, ai):
                       r'<span class="stat">\g<0></span>', esc(ai["evidence"][ref]))
         p.append('<a href="#row-%s" title="展开评测明细">%s</a>' % (esc(ref.split(".")[0]), text))
     return "".join(p) + '</div></div>'
+
+
+def change_groups(card):
+    rows = [b for b in card["benchmarks"] if "change" in b]
+    for key, label in CHANGE_LABELS:
+        yield key, label, sorted((b for b in rows if b["change"]["status"] == key),
+                                 key=lambda b: -abs(b["change"]["points"]))
+
+
+def change_note(b):
+    change, view = b["change"], b["overview"]
+    suffix = "（仅供参考）" if change["p_value"] is None else ""
+    if change["status"] == "flat":
+        return b["label"] + suffix
+    if b["id"] == "memory-locomo":
+        diff = signed_points(view["delta"], 4)
+    else:
+        diff = signed_points(change["points"], 2) + " 个百分点"
+    return "%s %s%s" % (b["label"], diff, suffix)
+
+
+def priority_checks(card):
+    for b in card["benchmarks"]:
+        change = b.get("change", {})
+        if change.get("status") == "down":
+            text = "%s。优先核对%s。" % (change_note(b), CHECK_MODULES[b["id"]])
+            if change["examples"]:
+                text += "样例 " + "、".join(change["examples"])
+            yield text
+        elif change.get("status") == "uncertain" and change["prompt_changed"] and change["points"] < 0:
+            yield ("%s 有 %d 题由对变错、%d 题由错变对。答题提示词有变，先固定提示词复验。"
+                   "若仍明显下降，优先检查%s。" % (b["label"], change["lost"], change["gained"], CHECK_MODULES[b["id"]]))
+
+
+def change_basis(card):
+    for b in card["benchmarks"]:
+        change = b.get("change")
+        if change:
+            yield b["label"], "。".join(filter(None, [change["reason"], change["trace"]]))
+
+
+def render_changes(card):
+    parts = ['<div class="change-counts">']
+    for key, label, rows in change_groups(card):
+        parts.append('<div class="%s"><span>%s</span><b>%d</b></div>' % (key if rows else "", label, len(rows)))
+    parts.append('</div><dl class="findings changes">')
+    for key, label, rows in change_groups(card):
+        if not rows:
+            continue
+        css = {"up": "benefit", "down": "blocker", "uncertain": "check", "flat": ""}[key]
+        links = ['<a href="#row-%s">%s</a>' % (esc(b["id"]), esc(change_note(b))) for b in rows]
+        parts.append('<div class="%s"><dt>%s</dt><dd>%s</dd></div>' % (css, label, "　".join(links)))
+    for text in priority_checks(card):
+        parts.append('<div><dt>排查方向</dt><dd>%s</dd></div>' % esc(text))
+    ai = card["conclusions"].get("analysis")
+    if ai and ai["items"]["actions"]:
+        actions = "".join(render_insight(row, ai, show_trace=True) for row in ai["items"]["actions"])
+        parts.append('<div class="blocker"><dt>优先处理</dt><dd>%s</dd></div>' % actions)
+    parts.append('</dl><details class="basis"><summary>查看与基线 #%s 的逐项判定依据</summary>' %
+                 esc(card["previous_run"].get("build_num") or "—"))
+    for label, text in change_basis(card):
+        parts.append('<p><strong>%s</strong>　%s</p>' % (esc(label), esc(text)))
+    parts.append('<p class="hint">主分差折算到百分制，达到 %g 分、评分完整且同题双侧配对检验 p &lt; 0.05 才标为明显变化。'
+                 '同一任务的多轮记录和变体按任务合并，LoCoMo 按对话合并。LongMemEval 提示词变化或缺少配对记录时仅供参考。'
+                 '疑似波动包含待复验项。</p></details>' % card["threshold"])
+    return "".join(parts)
 
 
 def render_core_html(card):
@@ -3386,16 +3632,28 @@ def render_core_html(card):
     ai = c.get("analysis")
     if ai:
         p.append('<a class="jump" href="#chart">看柱状图 ↓</a>')
-    p.append('</div></div><p class="tagline">%s</p><dl class="findings%s">' % (esc(c["verdict"]), " analysis" if ai else ""))
+    p.append('</div></div>')
+    if c["comparable"]:
+        p.append(render_changes(card))
+    else:
+        p.append('<p class="tagline">%s</p>' % esc(c["verdict"]))
+    secondary = ai and c["comparable"]
+    findings = []
     for key, css, (label, text) in zip(ANALYSIS_SECTIONS, ("benefit", "check", "blocker"), c["findings"]):
-        if not text:
+        if not text or (secondary and key == "actions"):
             continue
         if ai:
             content = "".join(render_insight(row, ai) for row in ai["items"][key])
         else:
             content = re.sub(r"(\d+(?:\.\d+)?%|通过 \d+/\d+)", r"<b>\1</b>", esc(text))
-        p.append('<div class="%s"><dt>%s</dt><dd>%s</dd></div>' % (css, label, content))
-    p.append('</dl></section>')
+        findings.append('<div class="%s"><dt>%s</dt><dd>%s</dd></div>' % (css, label, content))
+    if findings:
+        if secondary:
+            p.append('<details class="basis"><summary>查看 AI 分析与功能收益</summary>')
+        p.append('<dl class="findings%s">%s</dl>' % (" analysis" if ai else "", "".join(findings)))
+        if secondary:
+            p.append('</details>')
+    p.append('</section>')
     p.append(core_chart(card, summaries))
     p.append('<section class="panel" aria-label="评测结果"><div class="headrow">'
              '<h3>评测明细 <small>7 个能力维度 · 9 套评测</small></h3><span class="hint">%s</span></div>'
@@ -3422,9 +3680,18 @@ def render_core_markdown(card):
     source = analysis_label(c)
     if source:
         lines.extend([esc(source), ""])
+    for _, label, rows in change_groups(card):
+        if rows:
+            lines.append("- **%s**　%s" % (label, esc("、".join(map(change_note, rows)))))
+    for text in priority_checks(card):
+        lines.append("- **排查方向**　" + esc(text))
     for k, v in c["findings"]:
         if v:
             lines.append("- **%s**　%s" % (k, esc(v).replace("\n", "\n  - ")))
+    if c["comparable"]:
+        lines.extend(["", "<details><summary>查看逐项判定依据</summary>", ""])
+        lines.extend("- **%s**　%s" % (esc(label), esc(text)) for label, text in change_basis(card))
+        lines.extend(["", "</details>"])
 
     def table(headings, rows):
         lines.extend(["", "| " + " | ".join(headings) + " |", "|" + "---|" * len(headings)])

@@ -224,8 +224,8 @@ class CoreReportTests(unittest.TestCase):
         self.gaia(passed=True)
         card = self.card(first)
         self.assertEqual(card["conclusions"]["comparable"], 7)
-        self.assertEqual(card["conclusions"]["improvements"], ["gaia.accuracy"])
-        self.assertIn("0% → 100%", card["conclusions"]["verdict"])
+        self.assertEqual(card["conclusions"]["improvements"], [])
+        self.assertIn("1 项疑似波动", card["conclusions"]["verdict"])
         self.assertIn("基线 #1", report.render_markdown(card))
         self.assertEqual(report.render_html(card).count('class="column prior"'), 7)
         self.gaia("different", True)
@@ -245,22 +245,97 @@ class CoreReportTests(unittest.TestCase):
         self.write("go-benchmarks-report", data)
         card = self.card(first)
         c = card["conclusions"]
-        self.assertIn("与基线 #1 相比，7 项主指标可比，1 项提升、1 项下降、5 项持平", c["verdict"])
-        self.assertIn("下降最多的是 GAIA", c["verdict"])
-        self.assertIn("提升最多的是 Anthropic Skills", c["verdict"])
-        self.assertIn("GAIA", c["lines"][-1])
+        self.assertIn("0 项明显提升、0 项明显下降、2 项疑似波动、5 项主分持平", c["verdict"])
         ai = report.analysis_input(card)
-        self.assertIn("anthropic_skills.history", ai["benefit_sources"])
-        self.assertEqual(ai["regression_sources"], ["gaia.history"])
+        self.assertNotIn("anthropic_skills.history", ai["benefit_sources"])
+        self.assertEqual(ai["regression_sources"], [])
         self.assertIn("新增通过 0 次，新增失败 1 次", ai["evidence"]["gaia.history"])
         self.assertIn("新增通过 1 次，新增失败 0 次", ai["evidence"]["anthropic_skills.history"])
         self.assertIn("汇总对比", ai["evidence"]["summary-lme.history"])
-        report.validate_analysis({
-            "benefits": [{"title": "技能任务通过率提高", "analysis": "较历史基线新增通过任务。",
-                          "evidence": ["anthropic_skills.history"]}],
-            "concerns": [{"title": "准确率下降", "analysis": "较历史基线有新增失败。", "evidence": ["gaia.history"]}],
-            "actions": [{"priority": "P0", "title": "核对失败用例", "analysis": "比对本轮和基线的最终回答。",
-                         "evidence": ["gaia.history"]}]}, ai)
+        self.assertEqual(report.bench_lookup(card)["gaia"]["change"]["p_value"], 1)
+        with self.assertRaises(ValueError):
+            report.validate_analysis({"benefits": [], "concerns": [],
+                "actions": [{"priority": "P0", "title": "核对失败用例", "analysis": "比对本轮和基线的最终回答。",
+                             "evidence": ["gaia.history"]}]}, ai)
+
+    def test_exact_paired_test_and_repeated_conversation(self):
+        self.assertAlmostEqual(report.paired_p_value([1] * 9 + [-1] * 12), .6636238098144531)
+        self.assertEqual(report.paired_p_value([-1] * 6), .03125)
+        self.assertEqual(report.paired_p_value([0, 1, -1]), 1)
+        d = self.read("memory-final")
+        ids = ["s/q%d" % i for i in range(10)]
+        d.update(questions=10, expected_questions=10, graded_questions=10, sample_ids=ids,
+                 qa_scores=dict.fromkeys(ids, 1), official_score=1)
+        self.write("memory-final", d)
+        base = self.card()
+        d.update(qa_scores=dict.fromkeys(ids, 0), official_score=0)
+        self.write("memory-final", d)
+        b = report.bench_lookup(self.card(base))["memory-locomo"]
+        self.assertEqual((b["change"]["status"], b["change"]["p_value"]), ("uncertain", 1))
+        del report.bench_lookup(base)["memory-locomo"]["qa_scores"]
+        old = report.bench_lookup(self.card(base))["memory-locomo"]
+        self.assertIn("缺少完整配对记录", old["change"]["reason"])
+        self.assertEqual(old["overview"]["delta"], -1)
+
+    def test_skill_variants_share_one_task_and_small_changes_need_review(self):
+        metric = "skillcraft.evolution_pass"
+        group = dict(matched=300, new_pass=[("skill/" + v, "") for v in ("e1", "e2", "e3", "m1", "m2", "h1")])
+        card = dict(threshold=2, case_comparison={"groups": {metric: group}})
+        b = dict(id="skillcraft", primary_metric=metric, overview=dict(scale=100, delta=2))
+        grouped = report.primary_change(card, b, {})
+        self.assertEqual((grouped["status"], grouped["p_value"]), ("uncertain", 1))
+        group["new_pass"] = [("skill%d/e1" % i, "") for i in range(6)]
+        self.assertEqual(report.primary_change(card, b, {})["status"], "up")
+        group["matched"] = 600
+        b["overview"]["delta"] = 1
+        self.assertEqual(report.primary_change(card, b, {})["status"], "uncertain")
+
+    def test_summary_regression_needs_consistent_prompt_and_trace_evidence(self):
+        self.lme(True)
+        data = self.read("summary-lme-final")
+        ids = ["q%d" % i for i in range(8)]
+        data.update(cases=8, expected_cases=8, answers=24, paired=8, sample_ids=ids,
+                    qa_scores=dict.fromkeys(ids, 1), answer_instruction="private instruction",
+                    mode_traces={k: dict(long_context=True, summary_ondemand=True, calls=1) for k in ids})
+        for mode in report.LME_MODE:
+            data[mode].update(accuracy=1, correct_count=8, graded_count=8)
+        self.write("summary-lme-final", data)
+        base = self.card()
+        data["summary"].update(accuracy=0, correct_count=0)
+        data["qa_scores"] = dict.fromkeys(ids, 0)
+        data["mode_traces"]["q1"]["calls"] = 0
+        self.write("summary-lme-final", data)
+        lost = self.card(base)
+        self.assertEqual(lost["conclusions"]["regressions"], ["summary-lme.accuracy_summary"])
+        ai = report.analysis_input(lost)
+        self.assertIn("其中 7 道实际调用了检索", ai["evidence"]["summary-lme.trace"])
+        self.assertNotIn("private instruction", json.dumps(ai))
+        for render in (report.render_html, report.render_markdown):
+            self.assertIn("会话摘要生成与上下文组装", render(lost))
+        action = dict(priority="P0", title="复核会话摘要", analysis="核对摘要与原始证据。",
+                      evidence=["summary-lme.history", "summary-lme.trace"])
+        answer = dict(benefits=[], concerns=[], actions=[action])
+        report.validate_analysis(answer, ai)
+        with self.assertRaises(ValueError):
+            report.validate_analysis(dict(answer, actions=[dict(action, evidence=["summary-lme.history"])]), ai)
+        with patch.object(report, "request_analysis", return_value=(answer, {})):
+            report.add_analysis(lost)
+        intro = re.sub(r"<[^>]+>", "", report.render_html(lost).split('<section class="panel brief"', 1)[1].split('<details', 1)[0])
+        for text in ("复核会话摘要", "其中 7 道实际调用了检索", "明显下降", "P0"):
+            self.assertIn(text, intro)
+        with self.assertRaises(ValueError):
+            report.validate_analysis(dict(answer, actions=[dict(action, priority="P1")]), ai)
+        data["answer_instruction"] = "changed"
+        self.write("summary-lme-final", data)
+        changed = self.card(base)
+        self.assertEqual(changed["conclusions"]["regressions"], [])
+        self.assertIn("提示词有变", report.bench_lookup(changed)["summary-lme"]["change"]["reason"])
+        ai = report.analysis_input(changed)
+        with self.assertRaises(ValueError):
+            report.validate_analysis(dict(answer, actions=[dict(action, priority="P1",
+                                     evidence=["summary-lme.history"])]), ai)
+        with self.assertRaises(ValueError):
+            report.validate_analysis(dict(answer, actions=[dict(action, priority="P1", title="明显下降")]), ai)
 
     def test_token_history_compares_the_same_mode_only_when_scores_are_comparable(self):
         first = self.card()
@@ -653,7 +728,7 @@ class CoreReportTests(unittest.TestCase):
         self.assertEqual((history["prev"], history["value"], history["matched"]), (.5, .25, 3))
         self.assertIn("按 2 个任务等权平均", history["basis"])
         self.assertIn("-25.00 个百分点", report.render_markdown(current))
-        self.assertIn("tau-retail.history", report.analysis_input(current)["regression_sources"])
+        self.assertNotIn("tau-retail.history", report.analysis_input(current)["regression_sources"])
         self.meta["tau2_commit"] = "another"
         self.assertIsNone(report.bench_lookup(self.card(first))["tau-retail"]["overview"]["previous"])
 
